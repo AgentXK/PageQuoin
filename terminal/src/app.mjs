@@ -6,7 +6,7 @@ import open from 'open';
 import stringWidth from 'string-width';
 import {createAutosave} from './autosave.mjs';
 import {cleanBuildIntermediates, compilePDF, createPreview, logLimit, readSharedPDF} from './build.mjs';
-import {latexCompletions} from './completion.mjs';
+import {latexCompletions, referenceCompletion} from './completion.mjs';
 import {EditorBuffer, insertable, lineCells, safeText} from './editor.mjs';
 import {findMain, isTeX, listTeXFiles, newDocument, projectEntries, projectPath, readDocument, saveDocument} from './files.mjs';
 import {watchProjectFolder} from './folder-watch.mjs';
@@ -14,6 +14,7 @@ import {latexTokens} from './latex-syntax.mjs';
 import {useMouse} from './mouse.mjs';
 import {buildOutline} from './outline.mjs';
 import {BuildLogPopup, completionLayout, CompletionPopup, floatingLayout, MainFilePopup} from './popups.mjs';
+import {createReferenceIndex} from './references.mjs';
 import {readMainSelection, saveMainSelection, saveSession} from './session.mjs';
 import {activeSyntaxColors, palette, syntaxColors} from './theme.mjs';
 import {WrappedLines} from './wrap.mjs';
@@ -207,6 +208,7 @@ export function App({root, initial, mainFile, initialPDF, entries, session, auto
       ready: !session && !initial, quitting: false, sessionWrite: Promise.resolve(), savedWorkspaceKey: null,
       drag: null, resize: null, sidebarWidth: splitSidebarWidth, fileFraction: null,
       completion: null, mainPicker: null, internalClipboard: '', useInternalClipboard: false,
+      references: createReferenceIndex(root),
     };
     state.current.autosave = createAutosave({
       delay: autosaveDelay,
@@ -252,7 +254,8 @@ export function App({root, initial, mainFile, initialPDF, entries, session, auto
     ? editorViewport(currentTab, editorWidth, shownRows, model.resize?.axis !== 'width')
     : null;
   const activeCompletion = () => !model.prompt && !model.mainPicker && !model.logFocused &&
-    model.focus === 'editor' && model.completion?.tab === active() ? model.completion : null;
+    model.focus === 'editor' && model.completion?.tab === active() && model.completion?.items.length
+    ? model.completion : null;
   const completion = activeCompletion();
   const completionFrame = frameForCompletion(completion, viewport);
   const tabs = visibleTabs(model, columns);
@@ -495,6 +498,23 @@ export function App({root, initial, mainFile, initialPDF, entries, session, auto
   function suggest(tab) {
     model.completion = null;
     if (!tab || !isTeX(tab.file) || tab.selection) return;
+    const text = tab.text;
+    const cursor = tab.cursor;
+    const reference = referenceCompletion(text, cursor);
+    if (reference) {
+      const pending = {...reference, tab, index: 0, items: []};
+      model.completion = pending;
+      const openSources = new Map(model.tabs.filter(open => open.dirty).map(open => [open.file, open.text]));
+      const isCurrent = () => !model.quitting && model.completion === pending && active() === tab &&
+        tab.text === text && tab.cursor === cursor;
+      void model.references.match({...reference, openSources, currentFile: tab.file, isCurrent}).catch(() => []).then(items => {
+        if (!isCurrent()) return;
+        if (items.length) pending.items = items;
+        else model.completion = null;
+        refresh();
+      });
+      return;
+    }
     const {row, column} = tab.position;
     const line = tab.lines[row];
     const result = latexCompletions(line.text, column);
@@ -855,6 +875,7 @@ export function App({root, initial, mainFile, initialPDF, entries, session, auto
       });
     }
     return () => {
+      model.completion = null;
       model.autosave.dispose();
       model.build?.abort();
       void model.preview.close();
@@ -1040,7 +1061,7 @@ export function App({root, initial, mainFile, initialPDF, entries, session, auto
         tab.scrollDetached = false;
         model.completion = null;
         const changed = editTab(tab, () => tab.key(input, key, shownRows, editorLayout(tab, editorWidth)));
-        if (changed && !key.return && !key.tab) suggest(tab);
+        if (changed && !key.tab) suggest(tab);
       }
     }
     refresh();

@@ -30,6 +30,39 @@ const environments = (
   'frame columns column block alertblock tikzpicture listing lstlisting verbatim'
 ).split(' ');
 
+const citationCommands = new Set([
+  'cite', 'citep', 'citet', 'citealt', 'citealp', 'citeauthor', 'citeyear', 'citeyearpar',
+  'parencite', 'textcite', 'autocite', 'footcite', 'nocite', 'smartcite', 'supercite', 'fullcite', 'notecite',
+]);
+const referenceCommands = new Set(['ref', 'pageref', 'eqref', 'autoref', 'cref', 'cpageref', 'nameref', 'vref', 'vpageref']);
+const literalEnvironments = new Set([
+  'verbatim', 'verbatim*', 'Verbatim', 'BVerbatim', 'LVerbatim', 'lstlisting',
+  'minted', 'comment', 'filecontents', 'filecontents*',
+]);
+const referenceLookback = 2048;
+
+function skipReferenceTrivia(text, start) {
+  const trivia = /(?:\s|%[^\n]*)*/y;
+  trivia.lastIndex = start;
+  trivia.exec(text);
+  return trivia.lastIndex;
+}
+
+function endOfOptionalNote(text, start) {
+  let braces = 0;
+  for (let position = start + 1; position < text.length; position++) {
+    const character = text[position];
+    if (character === '\\') position++;
+    else if (character === '%') {
+      position = text.indexOf('\n', position + 1);
+      if (position === -1) return text.length;
+    } else if (character === '{') braces++;
+    else if (character === '}' && braces) braces--;
+    else if (character === ']' && !braces) return position + 1;
+  }
+  return text.length;
+}
+
 function isCodeAt(line, anchor) {
   const tokens = /\\(?:[A-Za-z@]+|.)?|%/gu;
   for (let match = tokens.exec(line); match; match = tokens.exec(line)) {
@@ -37,18 +70,99 @@ function isCodeAt(line, anchor) {
     const [token] = match;
     const after = match.index + token.length;
     if (token === '%' || after > anchor) return false;
-    if (token !== '\\verb') continue;
+    const listing = token === '\\lstinline';
+    if (token !== '\\verb' && !listing) continue;
 
-    const start = after + Number(line[after] === '*');
+    let start = after + Number(line[after] === '*');
+    if (listing && line[start] === '[') start = endOfOptionalNote(line, start);
+    if (anchor < start) return false;
     const code = line.codePointAt(start);
     if (code === undefined) continue;
     const delimiter = String.fromCodePoint(code);
     if (/\s/u.test(delimiter)) continue;
-    const close = line.indexOf(delimiter, start + delimiter.length);
+    const close = line.indexOf(listing && delimiter === '{' ? '}' : delimiter, start + delimiter.length);
     if (close === -1 || anchor <= close) return false;
     tokens.lastIndex = close + delimiter.length;
   }
   return true;
+}
+
+function isReferenceCodeAt(text, anchor) {
+  const start = anchor ? text.lastIndexOf('\n', anchor - 1) + 1 : 0;
+  const end = text.indexOf('\n', anchor);
+  return isCodeAt(text.slice(start, end === -1 ? text.length : end), anchor - start);
+}
+
+function isInLiteralEnvironment(text, anchor) {
+  // Check nearby environments without reparsing a large manuscript on each keystroke.
+  const start = Math.max(0, anchor - 8192);
+  const window = text.slice(start, anchor);
+  let active = null;
+  for (const match of window.matchAll(/\\(begin|end)\s*\{([A-Za-z*]+)\}/g)) {
+    const [, action, environment] = match;
+    if (active) {
+      if (action === 'end' && environment === active) active = null;
+    } else if (action === 'begin' && literalEnvironments.has(environment) &&
+        isReferenceCodeAt(text, start + match.index)) {
+      active = environment;
+    }
+  }
+  return active !== null;
+}
+
+function maskComments(text) {
+  return text.replace(/%[^\r\n]*/g, comment => ' '.repeat(comment.length));
+}
+
+function findReferenceArgument(text, cursor) {
+  const lower = Math.max(0, cursor - referenceLookback);
+  const before = text.slice(lower, cursor);
+  for (const match of before.matchAll(/\\([A-Za-z]+)\*?/g)) {
+    const name = match[1].toLowerCase();
+    const kind = citationCommands.has(name) ? 'citation' : referenceCommands.has(name) ? 'label' : null;
+    if (!kind) continue;
+
+    let opening = skipReferenceTrivia(before, match.index + match[0].length);
+    for (let notes = 0; notes < 2 && before[opening] === '['; notes++) {
+      opening = skipReferenceTrivia(before, endOfOptionalNote(before, opening));
+    }
+    if (before[opening] !== '{') continue;
+    const left = maskComments(before.slice(opening + 1));
+    if (/[{}]/u.test(left)) continue;
+    const anchor = lower + match.index;
+    if (isReferenceCodeAt(text, anchor) && !isInLiteralEnvironment(text, anchor)) {
+      return {kind, left, argumentStart: lower + opening + 1};
+    }
+  }
+  return null;
+}
+
+export function referenceCompletion(text, cursor) {
+  if (!Number.isInteger(cursor) || cursor <= 0 || cursor > text.length) return null;
+  const argument = findReferenceArgument(text, cursor);
+  if (!argument || !isReferenceCodeAt(text, cursor)) return null;
+  const {kind, left, argumentStart} = argument;
+  const comma = left.lastIndexOf(',');
+  const part = left.slice(comma + 1);
+  let start = argumentStart + comma + 1 + part.length - part.trimStart().length;
+  const query = text.slice(start, cursor).trimEnd();
+  if (/[\\%#\p{Cc}]/u.test(query)) return null;
+
+  const right = text.slice(cursor, cursor + referenceLookback);
+  const suffix = /^[^,\s{}\\%#\p{Cc}]*/u.exec(right)[0];
+  let end = cursor + suffix.length;
+  // A caret before the padding of an existing key still replaces that key.
+  if (!query && !suffix) {
+    const paddedKey = /^(\s+)([^,\s{}\\%#\p{Cc}]+)/u.exec(right);
+    if (paddedKey) {
+      start = cursor + paddedKey[1].length;
+      end = start + paddedKey[2].length;
+    }
+  }
+  const remaining = maskComments(right).split(/[{}\\#]/, 1)[0];
+  const keys = [...left.slice(0, Math.max(0, comma)).split(','), ...remaining.split(',').slice(1)];
+  const excludedKeys = [...new Set(keys.map(key => key.trim()).filter(key => /^[^\s\\{}%#\p{Cc}]+$/u.test(key)))];
+  return {kind, query, start, end, excludedKeys};
 }
 
 export function latexCompletions(line, column) {

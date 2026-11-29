@@ -1,4 +1,5 @@
 import * as fs from 'node:fs/promises';
+import {constants} from 'node:fs';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 
@@ -22,8 +23,9 @@ export async function projectPath(root, input, {create = false} = {}) {
   return file;
 }
 
-async function readTextFile(file) {
-  const handle = await fs.open(file, 'r');
+async function readTextFile(file, noFollow = false) {
+  const flags = noFollow ? constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0) : 'r';
+  const handle = await fs.open(file, flags);
   try {
     const info = await handle.stat();
     if (!info.isFile()) throw new Error('Choose a regular text file.');
@@ -83,8 +85,8 @@ export function encodeText(text, format) {
   return Buffer.concat([format.prefix, body]);
 }
 
-export async function readDocument(file) {
-  const {bytes, mode} = await readTextFile(file);
+export async function readDocument(file, {noFollow = false} = {}) {
+  const {bytes, mode} = await readTextFile(file, noFollow);
   return {bytes, mode, ...decodeText(bytes)};
 }
 
@@ -131,11 +133,12 @@ export async function projectEntries(root, folder) {
   return entries;
 }
 
-export async function listTeXFiles(root) {
+export async function listProjectFiles(root, matches, {entryLimit = Infinity} = {}) {
   const project = await fs.realpath(root);
   const folders = [project];
   const files = [];
-  while (folders.length) {
+  let visited = 0;
+  while (folders.length && visited < entryLimit) {
     const folder = folders.pop();
     let entries;
     try {
@@ -146,9 +149,10 @@ export async function listTeXFiles(root) {
       continue;
     }
     for (const entry of entries) {
+      if (++visited > entryLimit) break;
       if (entry.directory) {
         if (entry.name !== 'node_modules') folders.push(entry.path);
-      } else if (isTeX(entry.name)) {
+      } else if (matches(entry.name)) {
         files.push({
           path: entry.path,
           relative: path.relative(project, entry.path).split(path.sep).join('/'),
@@ -160,6 +164,10 @@ export async function listTeXFiles(root) {
   const order = new Intl.Collator(undefined, {numeric: true});
   files.sort((a, b) => a.nested - b.nested || order.compare(a.relative, b.relative));
   return files.map(file => file.path);
+}
+
+export function listTeXFiles(root) {
+  return listProjectFiles(root, isTeX);
 }
 
 export async function findMain(root, initialFile) {

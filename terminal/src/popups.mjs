@@ -52,8 +52,10 @@ export function completionLayout({columns, height, cursorX, cursorY, items, inde
   const rows = Math.min(visibleRows, (opensBelow ? below : above) - 2);
   if (rows < 1) return null;
 
-  const labelWidth = Math.max(...items.map(({label}) => stringWidth(safeText(label))));
-  const width = Math.min(columns, Math.max(12, labelWidth + 4));
+  const preferredWidth = 'detail' in items[0]
+    ? Math.min(68, Math.max(36, Math.floor(columns * 0.8)))
+    : Math.max(12, Math.max(...items.map(({label}) => stringWidth(safeText(label)))) + 4);
+  const width = Math.min(columns, preferredWidth);
   const popupHeight = rows + 2;
   return {
     left: Math.max(0, Math.min(cursorX - 1, columns - width)),
@@ -75,13 +77,13 @@ export function CompletionPopup({frame, items, index, panelRef}) {
   return h(Box, {ref: panelRef, position: 'absolute', left, top, width, height, flexDirection: 'column',
     borderStyle: 'round', overflow: 'hidden', backgroundColor: terminalBackground,
     borderColor: palette.focusBorder},
-  ...items.slice(offset, offset + rows).map(({label}, row) => {
+  ...items.slice(offset, offset + rows).map(({label, detail}, row) => {
     const selected = offset + row === index;
     return h(Box, {key: offset + row, height: 1, flexShrink: 0,
       backgroundColor: selected ? palette.selection : undefined},
-      line(' ' + safeText(label), {
-        color: selected ? palette.selectionText : undefined, bold: selected,
-      }));
+      h(Text, {wrap: 'truncate-end', color: selected ? palette.selectionText : undefined},
+        h(Text, {bold: selected}, ' ' + safeText(label)),
+        detail && h(Text, {color: selected ? palette.selectionText : palette.muted}, '  ·  ' + safeText(detail))));
   }));
 }
 

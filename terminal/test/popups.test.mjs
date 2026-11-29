@@ -87,3 +87,14 @@ test('the completion popup covers underlying text without moving the source rows
   assert.match(lines[frame.top + 1], /^x+│ \\section +│x+$/);
   assert.match(lines[frame.top + 2], /^x+│ \\subsection +│x+$/);
 });
+
+test('reference candidates keep the key and show bibliography details in the existing popup', () => {
+  const columns = 56;
+  const height = 10;
+  const items = [{label: 'smith2024', text: 'smith2024', detail: 'Ada Smith · 2024 · A Long Title About Motion'}];
+  const frame = completionLayout({columns, height, cursorX: 28, cursorY: 3, items, index: 0});
+  const output = renderToString(h(Box, {width: columns, height, position: 'relative'},
+    h(CompletionPopup, {frame, items, index: 0})), {columns});
+  assert.ok(frame.left + frame.width <= columns);
+  assert.match(stripVTControlCharacters(output), /│ smith2024  ·  Ada Smith · 2024/);
+});
