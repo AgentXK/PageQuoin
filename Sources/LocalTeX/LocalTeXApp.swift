@@ -360,7 +360,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             projectHistory.update(current)
         }
         let existingWindow = NSApp.orderedWindows.first { window in
-            guard let workspace = window.contentViewController as? WorkspaceController,
+            guard window.isVisible || window.isMiniaturized,
+                  let workspace = window.contentViewController as? WorkspaceController,
                   let directory = workspace.projectDirectory else { return false }
             return ProjectHistory.normalized(directory).path == project.directory.path
         }

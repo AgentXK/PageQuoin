@@ -2,7 +2,7 @@
 
 PageQuoin 是一个自用极简 LaTeX 编辑器，完全由 GPT 生成。
 
-提供 macOS 桌面版，以及支持 Windows、Linux 和 macOS 的终端版。两版均使用 Tectonic 编译。 [桌面版 v1.3.0](https://github.com/AgentXK/PageQuoin/releases/download/desktop-v1.3.0/PageQuoin-1.3.0-macOS-universal.zip) · [终端版（2026-11-29）](https://github.com/AgentXK/PageQuoin/releases/download/terminal-2026-11-29/pagequoin-terminal-2026.11.29.tgz) · [Tectonic 安装文档](https://tectonic-typesetting.github.io/book/latest/installation/)
+提供 macOS 桌面版，以及支持 Windows、Linux 和 macOS 的终端版。两版均使用 Tectonic 编译。 [桌面版（2026-12-07）](https://github.com/AgentXK/PageQuoin/releases/download/desktop-2026-12-07/PageQuoin-2026.12.7-macOS-universal.zip) · [终端版（2026-11-29）](https://github.com/AgentXK/PageQuoin/releases/download/terminal-2026-11-29/pagequoin-terminal-2026.11.29.tgz) · [Tectonic 安装文档](https://tectonic-typesetting.github.io/book/latest/installation/)
 
 桌面版和终端版独立发布。新 Release 以对应版本的发布日期命名，历史版本继续使用原有编号。
 

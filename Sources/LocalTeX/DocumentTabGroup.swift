@@ -10,19 +10,31 @@ final class DocumentTabGroup: NSObject {
         }
     }
 
+    private struct WindowClose {
+        let selectedTab: TeXDocument
+        var remaining: ArraySlice<TeXDocument>
+        var cancelled = false
+    }
+
     private var members: [Member] = []
     private weak var active: TeXDocument?
     private weak var window: DocumentTabWindow?
     private weak var closeRequested: TeXDocument?
-    private var keepWindowForCloseRequest = true
+    private var windowClose: WindowClose?
     private var deferredOpenings: [() -> Void] = []
 
     var workspaceLayout: WorkspaceLayout = .split
     var pendingProjectPDF: ProjectHistory.PDFPosition?
     var documents: [TeXDocument] { members.compactMap(\.document) }
-    var canSwitchTabs: Bool { documents.count > 1 && window?.attachedSheet == nil }
+    var canSwitchTabs: Bool { documents.count > 1 && canStartClose }
 
-    func isReviewingClose(of document: TeXDocument) -> Bool { closeRequested === document }
+    private var canStartClose: Bool {
+        windowClose == nil && closeRequested == nil && window?.attachedSheet == nil
+    }
+
+    func isReviewingClose(of document: TeXDocument) -> Bool {
+        windowClose != nil || closeRequested === document
+    }
 
     func add(_ document: TeXDocument) {
         members.append(Member(document))
@@ -30,15 +42,21 @@ final class DocumentTabGroup: NSObject {
     }
 
     func show(_ document: TeXDocument, onShown: ((Bool) -> Void)? = nil) {
-        guard documents.contains(where: { $0 === document }), let workspace = document.workspace,
-              let controller = document.windowControllers.first else { onShown?(false); return }
-        if active !== document && window?.attachedSheet != nil {
+        if windowClose != nil || (active !== document && !canStartClose) {
             deferredOpenings.append { [weak self, weak document] in
                 if let self, let document { show(document, onShown: onShown) }
                 else { onShown?(false) }
             }
             return
         }
+        let shown = display(document)
+        onShown?(shown)
+    }
+
+    @discardableResult
+    private func display(_ document: TeXDocument) -> Bool {
+        guard documents.contains(where: { $0 === document }), let workspace = document.workspace,
+              let controller = document.windowControllers.first else { return false }
         let isNewWindow = window == nil
         let window = window ?? DocumentTabWindow(tabs: self)
         var previousPreview: WorkspaceController.TabPreview?
@@ -60,6 +78,7 @@ final class DocumentTabGroup: NSObject {
             controller.synchronizeWindowTitleWithDocumentName()
             window.isDocumentEdited = document.isDocumentEdited
             workspace.installToolbar(on: window)
+            window.routeCloseButtonToWindow()
             if isNewWindow {
                 NotificationCenter.default.addObserver(self, selector: #selector(sheetEnded(_:)),
                                                        name: NSWindow.didEndSheetNotification, object: window)
@@ -81,11 +100,11 @@ final class DocumentTabGroup: NSObject {
         workspace.restoreProjectPDFIfReady()
         workspace.restoreEditorPositionAfterTabSwitch()
         noteActiveProject()
-        onShown?(true)
+        return true
     }
 
     func select(_ id: ObjectIdentifier) {
-        guard window?.attachedSheet == nil,
+        guard canStartClose,
               let document = documents.first(where: { ObjectIdentifier($0) == id }) else { return }
         show(document)
     }
@@ -101,44 +120,76 @@ final class DocumentTabGroup: NSObject {
         requestClose(document)
     }
 
-    func closeActiveTab(keepingProjectWindow: Bool = true) -> Bool {
+    func closeActiveTab() -> Bool {
         guard let active else { return false }
-        requestClose(active, keepingProjectWindow: keepingProjectWindow)
+        requestClose(active)
         return true
     }
 
-    private func requestClose(_ document: TeXDocument, keepingProjectWindow: Bool = true) {
-        guard closeRequested == nil, window?.attachedSheet == nil else { return }
-        // Present the save sheet on the shared window belonging to the document being closed.
-        if document.isDocumentEdited && active !== document { show(document) }
+    func requestWindowClose() -> Bool {
+        guard let active else { return false }
+        guard canStartClose else { return true }
+        windowClose = WindowClose(selectedTab: active, remaining: documents[...])
+        continueWindowClose()
+        return true
+    }
+
+    private func requestClose(_ document: TeXDocument) {
+        guard canStartClose else { return }
+        reviewClose(document)
+    }
+
+    private func reviewClose(_ document: TeXDocument) {
         closeRequested = document
-        keepWindowForCloseRequest = keepingProjectWindow
+        // Show the document on the shared window so AppKit can attach its save sheet.
+        if document.isDocumentEdited && active !== document { display(document) }
         document.canClose(withDelegate: self, shouldClose: #selector(closeDecision(_:shouldClose:contextInfo:)),
                           contextInfo: nil)
     }
 
     @objc private func closeDecision(_ document: NSDocument, shouldClose: Bool,
                                      contextInfo: UnsafeMutableRawPointer?) {
-        guard shouldClose, let document = document as? TeXDocument else {
-            closeRequested = nil
-            return
-        }
-        let keepWindow = keepWindowForCloseRequest
+        guard let document = document as? TeXDocument else { return }
         Task { @MainActor [weak self] in
             guard let self, closeRequested === document else { return }
-            document.close(keepingProjectWindow: keepWindow)
             closeRequested = nil
+            if windowClose != nil {
+                if !shouldClose { windowClose?.cancelled = true }
+                continueWindowClose()
+            } else if shouldClose {
+                document.close(keepingProjectWindow: true)
+            }
+            flushOpenings()
         }
+    }
+
+    private func continueWindowClose() {
+        guard var closing = windowClose, closeRequested == nil, window?.attachedSheet == nil else { return }
+        if !closing.cancelled, let next = closing.remaining.popFirst() {
+            windowClose = closing
+            reviewClose(next)
+            return
+        }
+        // Keep the selected tab and its position in project history even if reviewing
+        // unsaved changes temporarily selected other tabs.
+        if active !== closing.selectedTab { display(closing.selectedTab) }
+        if !closing.cancelled, let window {
+            noteActiveProject()
+            closeWindow(window)
+            for document in documents { document.close() }
+        }
+        windowClose = nil
     }
 
     @objc private func sheetEnded(_ notification: Notification) {
         Task { @MainActor [weak self] in
+            self?.continueWindowClose()
             self?.flushOpenings()
         }
     }
 
     private func flushOpenings() {
-        guard window?.attachedSheet == nil else { return }
+        guard canStartClose else { return }
         let openings = deferredOpenings
         deferredOpenings.removeAll()
         for open in openings { open() }
@@ -150,8 +201,9 @@ final class DocumentTabGroup: NSObject {
         if active === document, !documents.isEmpty {
             let next = documents[min(previous.firstIndex(where: { $0 === document }) ?? 0, documents.count - 1)]
             show(next)
-        } else if active === document, keepingProjectWindow, let window {
-            showEmptyWorkspace(in: window, afterClosing: document)
+        } else if active === document, let window {
+            if keepingProjectWindow { showEmptyWorkspace(in: window, afterClosing: document) }
+            else { closeWindow(window) }
         } else {
             if active === document {
                 active = nil
@@ -161,6 +213,15 @@ final class DocumentTabGroup: NSObject {
             refresh()
             noteActiveProject()
         }
+    }
+
+    private func closeWindow(_ window: DocumentTabWindow) {
+        // The shared project window must be closed before NSDocument tears down its views.
+        window.makeFirstResponder(nil)
+        active?.windowControllers.first?.window = nil
+        active = nil
+        self.window = nil
+        window.close()
     }
 
     private func showEmptyWorkspace(in window: DocumentTabWindow, afterClosing document: TeXDocument) {
@@ -181,6 +242,7 @@ final class DocumentTabGroup: NSObject {
         window.representedURL = nil
         window.isDocumentEdited = false
         workspace.installToolbar(on: window)
+        window.routeCloseButtonToWindow()
         if !window.styleMask.contains(.fullScreen) { window.setFrame(frame, display: false) }
         if let sidebar { workspace.restoreSidebar(sidebar) }
         workspace.setWorkspaceLayout(workspaceLayout)
@@ -234,9 +296,17 @@ private final class DocumentTabWindow: NSWindow {
         Self.documentFreeWindows.removeValue(forKey: ObjectIdentifier(self))
     }
 
+    func routeCloseButtonToWindow() {
+        // Attaching a document controller can rebind the red button to that document.
+        let button = standardWindowButton(.closeButton)
+        button?.target = self
+        button?.action = #selector(performClose(_:))
+    }
+
     override func performClose(_ sender: Any?) {
-        if tabs?.closeActiveTab(keepingProjectWindow: false) == true { return }
-        super.performClose(sender)
+        guard attachedSheet == nil, styleMask.contains(.closable) else { return }
+        if tabs?.requestWindowClose() == true { return }
+        close()
     }
 
     override func close() {
@@ -244,6 +314,7 @@ private final class DocumentTabWindow: NSWindow {
             workspace.closeWorkspace()
         }
         super.close()
+        contentViewController = nil
         releaseFromEmptyWorkspace()
     }
 
