@@ -11,35 +11,35 @@ struct CompilationResult: Sendable {
     let pdfExportWarning: String?
 }
 
-enum TectonicError: LocalizedError {
-    case engineNotFound
-    case invalidEngine(URL)
-    case failed(status: Int32, log: String, diagnostics: [BuildDiagnostic])
-    case missingPDF(log: String, diagnostics: [BuildDiagnostic])
+enum CompilationError: LocalizedError {
+    case engineNotFound(String)
+    case invalidEngine(String, URL)
+    case failed(String, status: Int32, log: String, diagnostics: [BuildDiagnostic])
+    case missingPDF(String, log: String, diagnostics: [BuildDiagnostic])
 
     var errorDescription: String? {
         switch self {
-        case .engineNotFound:
-            "Tectonic was not found. Install it with brew install tectonic or choose its executable from the Build menu."
-        case let .invalidEngine(url):
-            "Could not run the selected Tectonic executable at \(url.path)."
-        case let .failed(status, _, _):
-            "Tectonic failed with exit code \(status)."
-        case .missingPDF:
-            "Tectonic finished without generating a PDF. Check that the document contains typeset material."
+        case let .engineNotFound(name):
+            "\(name) was not found. Install it with brew install \(name.lowercased()) or choose its executable from the Build menu."
+        case let .invalidEngine(name, url):
+            "Could not run the selected \(name) executable at \(url.path)."
+        case let .failed(name, status, _, _):
+            "\(name) failed with exit code \(status)."
+        case let .missingPDF(name, _, _):
+            "\(name) finished without generating a PDF. Check that the document contains typeset material."
         }
     }
 
     var log: String? {
         switch self {
-        case let .failed(_, log, _), let .missingPDF(log, _): log
+        case let .failed(_, _, log, _), let .missingPDF(_, log, _): log
         default: nil
         }
     }
 
     var diagnostics: [BuildDiagnostic] {
         switch self {
-        case let .failed(_, _, diagnostics), let .missingPDF(_, diagnostics): diagnostics
+        case let .failed(_, _, _, diagnostics), let .missingPDF(_, _, diagnostics): diagnostics
         default: []
         }
     }
@@ -47,7 +47,7 @@ enum TectonicError: LocalizedError {
 
 struct TectonicCompiler {
     static func siblingPDFURL(for target: URL) -> URL? {
-        guard target.isFileURL, ["tex", "ltx"].contains(target.pathExtension.lowercased()) else { return nil }
+        guard target.isFileURL, ["tex", "ltx", "typ"].contains(target.pathExtension.lowercased()) else { return nil }
         return target.deletingPathExtension().appendingPathExtension("pdf")
     }
 
@@ -63,9 +63,10 @@ struct TectonicCompiler {
         try BuildArtifactStore.shared.clear(in: projectRoot)
     }
 
-    static func findEngine() -> URL? {
+    static func findEngine(typst: Bool = false) -> URL? {
         let environment = ProcessInfo.processInfo.environment
-        if let path = environment["TECTONIC_PATH"], !path.isEmpty {
+        let executable = typst ? "typst" : "tectonic"
+        if let path = environment[typst ? "TYPST_PATH" : "TECTONIC_PATH"], !path.isEmpty {
             let override = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
             if isExecutable(override) { return override }
         }
@@ -83,22 +84,23 @@ struct TectonicCompiler {
             home.appendingPathComponent("bin", isDirectory: true),
         ]
         return (pathDirectories + installDirectories)
-            .map { $0.appendingPathComponent("tectonic", isDirectory: false) }
+            .map { $0.appendingPathComponent(executable, isDirectory: false) }
             .first(where: isExecutable)
     }
 
     static func compile(
         source: String, fileURL: URL?, engineURL: URL?,
-        projectRoot: URL? = nil, unsavedSources: [URL: String] = [:]
+        projectRoot: URL? = nil, unsavedSources: [URL: String] = [:], untitledTypst: Bool = false
     ) async throws -> CompilationResult {
         let run = CompilationRun()
+        let typst = fileURL.map { $0.pathExtension.lowercased() == "typ" } ?? untitledTypst
         let result: CompilationResult = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 DispatchQueue.global(qos: .userInitiated).async {
                     continuation.resume(with: Result {
                         try compileSnapshot(
                             source: source, fileURL: fileURL, engineURL: engineURL,
-                            projectRoot: projectRoot, unsavedSources: unsavedSources, run: run
+                            projectRoot: projectRoot, unsavedSources: unsavedSources, typst: typst, run: run
                         )
                     })
                 }
@@ -110,18 +112,19 @@ struct TectonicCompiler {
         return result
     }
 
-    private static func isExecutable(_ url: URL) -> Bool {
+    static func isExecutable(_ url: URL) -> Bool {
         FileManager.default.isExecutableFile(atPath: url.path)
             && (try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
     }
 
     private static func compileSnapshot(
         source: String, fileURL: URL?, engineURL: URL?,
-        projectRoot: URL?, unsavedSources: [URL: String], run: CompilationRun
+        projectRoot: URL?, unsavedSources: [URL: String], typst: Bool, run: CompilationRun
     ) throws -> CompilationResult {
         try run.checkCancellation()
-        guard let engine = engineURL ?? findEngine() else { throw TectonicError.engineNotFound }
-        guard isExecutable(engine) else { throw TectonicError.invalidEngine(engine) }
+        let name = typst ? "Typst" : "Tectonic"
+        guard let engine = engineURL ?? findEngine(typst: typst) else { throw CompilationError.engineNotFound(name) }
+        guard isExecutable(engine) else { throw CompilationError.invalidEngine(name, engine) }
 
         let export = fileURL.flatMap(siblingPDFURL(for:)).map { destination in
             Result { try SiblingPDFExport(destination: destination) }
@@ -134,29 +137,42 @@ struct TectonicCompiler {
 
         let resultDirectory = directory.appendingPathComponent("output", isDirectory: true)
         try files.createDirectory(at: resultDirectory, withIntermediateDirectories: false)
-        let snapshot = directory.appendingPathComponent("source.tex")
-        try Data(source.utf8).write(to: snapshot)
-        let logURL = resultDirectory.appendingPathComponent("tectonic-output.log")
+        let pdfURL = resultDirectory.appendingPathComponent("texput.pdf")
+        let logURL = resultDirectory.appendingPathComponent("compiler-output.log")
         try Data().write(to: logURL)
-        let input = try FileHandle(forReadingFrom: snapshot)
-        defer { try? input.close() }
         let output = try FileHandle(forWritingTo: logURL)
         defer { try? output.close() }
 
         let stagedProject = directory.appendingPathComponent("project", isDirectory: true)
-        let overlay = ProjectOverlay(source: source, fileURL: fileURL, root: projectRoot, unsavedSources: unsavedSources)
+        let overlay = ProjectOverlay(source: source, fileURL: fileURL, root: projectRoot,
+                                     unsavedSources: unsavedSources, preserveNestedInput: typst)
         let workingDirectory = try overlay?.stage(at: stagedProject, run: run)
             ?? fileURL?.deletingLastPathComponent() ?? directory
 
-        // Standard input keeps the main buffer's job name independent of the working directory.
         let process = Process()
         process.executableURL = engine
-        process.currentDirectoryURL = workingDirectory
-        process.arguments = [
-            "--untrusted", "--color", "never", "--keep-intermediates", "--keep-logs",
-            "--synctex", "--outdir", resultDirectory.path, "-"
-        ]
-        process.standardInput = input
+        if typst {
+            // Typst resolves stdin at the project root. Pass a real path for a nested
+            // main file so both sibling imports and root-relative assets resolve.
+            let root = overlay == nil ? workingDirectory : stagedProject
+            let path = overlay.map { root.appendingPathComponent($0.mainPath.joined(separator: "/")).path } ?? "-"
+            process.currentDirectoryURL = root
+            process.arguments = ["compile", "--root", root.path, "--diagnostic-format", "short", path, pdfURL.path]
+        } else {
+            process.currentDirectoryURL = workingDirectory
+            process.arguments = [
+                "--untrusted", "--color", "never", "--keep-intermediates", "--keep-logs",
+                "--synctex", "--outdir", resultDirectory.path, "-"
+            ]
+        }
+        var input: FileHandle?
+        if !typst || overlay == nil {
+            let snapshot = directory.appendingPathComponent("source")
+            try Data(source.utf8).write(to: snapshot)
+            input = try FileHandle(forReadingFrom: snapshot)
+        }
+        defer { try? input?.close() }
+        process.standardInput = input ?? FileHandle.nullDevice
         process.standardOutput = output
         process.standardError = output
         try run.start(process)
@@ -165,27 +181,36 @@ struct TectonicCompiler {
         let engineLog = String(decoding: try Data(contentsOf: logURL), as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let log = overlay?.originalPaths(in: engineLog, stagedAt: stagedProject) ?? engineLog
-        let transcript = readLog("texput.log", from: resultDirectory)
-        let bibliographyLog = readLog("texput.blg", from: resultDirectory)
-        var diagnostics = TectonicDiagnostics(target: fileURL, projectRoot: projectRoot).parse(
-            output: log, transcript: overlay?.originalPaths(in: transcript, stagedAt: stagedProject) ?? transcript,
-            bibliographyLog: bibliographyLog
-        )
-        let pdfURL = resultDirectory.appendingPathComponent("texput.pdf")
+        let diagnostics: [BuildDiagnostic]
+        if typst {
+            diagnostics = TypstDiagnostics(target: fileURL, root: overlay?.root ?? workingDirectory).parse(output: log)
+        } else {
+            let transcript = readLog("texput.log", from: resultDirectory)
+            diagnostics = TectonicDiagnostics(target: fileURL, projectRoot: projectRoot).parse(
+                output: log, transcript: overlay?.originalPaths(in: transcript, stagedAt: stagedProject) ?? transcript,
+                bibliographyLog: readLog("texput.blg", from: resultDirectory)
+            )
+        }
         guard process.terminationStatus == 0 else {
-            throw TectonicError.failed(status: process.terminationStatus, log: log, diagnostics: diagnostics)
+            throw CompilationError.failed(name, status: process.terminationStatus, log: log, diagnostics: diagnostics)
         }
         guard let pdf = try? Data(contentsOf: pdfURL), pdf.starts(with: "%PDF-".utf8),
               let document = CGPDFDocument(pdfURL as CFURL), document.numberOfPages > 0 else {
-            throw TectonicError.missingPDF(log: log, diagnostics: diagnostics)
+            throw CompilationError.missingPDF(name, log: log, diagnostics: diagnostics)
         }
-        let syncTeX = ["texput.synctex.gz", "texput.synctex"].lazy
+        let syncTeX = typst ? nil : ["texput.synctex.gz", "texput.synctex"].lazy
             .compactMap { try? Data(contentsOf: resultDirectory.appendingPathComponent($0), options: .mappedIfSafe) }
             .first.flatMap {
                 SyncTeXMap(data: $0, mainFile: fileURL, workingDirectory: workingDirectory,
                            stagedProjectRoot: overlay == nil ? nil : stagedProject,
                            originalProjectRoot: overlay?.root ?? projectRoot)
             }
+        return try result(pdf: pdf, log: log, diagnostics: diagnostics, syncTeX: syncTeX, export: export, run: run)
+    }
+
+    static func result(pdf: Data, log: String, diagnostics: [BuildDiagnostic], syncTeX: SyncTeXMap?,
+                       export: Result<SiblingPDFExport, Error>?, run: CompilationRun) throws -> CompilationResult {
+        var diagnostics = diagnostics
         var exportedPDF: URL?
         var pdfExportWarning: String?
         if let export {
@@ -214,7 +239,7 @@ struct TectonicCompiler {
     }
 }
 
-private final class SiblingPDFExport {
+final class SiblingPDFExport {
     let url: URL
     private let folder: URL
     private let descriptor: Int32
@@ -280,31 +305,157 @@ private final class SiblingPDFExport {
     }
 }
 
+private func projectPath(_ file: URL, in root: URL) -> [String]? {
+    guard file.isFileURL else { return nil }
+    let path = file.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+    let base = root.pathComponents
+    guard path.count > base.count, path.starts(with: base) else { return nil }
+    return Array(path.dropFirst(base.count))
+}
+
+// A watch process needs stable paths. Only the folders containing open buffers
+// are materialized; the other entries point at the original project on disk.
+final class TypstWatchProject {
+    let root: URL
+    let input: URL
+    private let originalRoot: URL?
+    private let mainPath: [String]
+    private var previous: [[String]: String] = [:]
+    private var directoryDates: [[String]: Date] = [:]
+    private let files = FileManager.default
+
+    init(directory: URL, target: URL?, projectRoot: URL?) {
+        root = directory.appendingPathComponent("project", isDirectory: true)
+        if let target {
+            let file = target.resolvingSymlinksInPath().standardizedFileURL
+            let folder = (projectRoot ?? file.deletingLastPathComponent()).resolvingSymlinksInPath().standardizedFileURL
+            if let path = projectPath(file, in: folder) {
+                originalRoot = folder
+                mainPath = path
+            } else {
+                originalRoot = file.deletingLastPathComponent()
+                mainPath = [file.lastPathComponent]
+            }
+        } else {
+            originalRoot = nil
+            mainPath = ["Untitled.typ"]
+        }
+        input = root.appendingPathComponent(mainPath.joined(separator: "/"), isDirectory: false)
+    }
+
+    func update(source: String, buffers: [URL: String], run: CompilationRun, force: Bool = false) throws {
+        try run.checkCancellation()
+        var sources = [mainPath: source]
+        if let originalRoot {
+            for (file, text) in buffers {
+                if let path = projectPath(file, in: originalRoot), path != mainPath { sources[path] = text }
+            }
+        }
+        var directories: Set<[String]> = [[]]
+        for path in sources.keys {
+            for depth in 1..<path.count { directories.insert(Array(path.prefix(depth))) }
+        }
+
+        let changedPaths = sources.keys != previous.keys
+        var changed = changedPaths
+        var dates: [[String]: Date] = [:]
+        // Publishing the sibling PDF must not trigger another watch cycle.
+        let output = mainPath.dropLast() + [input.deletingPathExtension().appendingPathExtension("pdf").lastPathComponent]
+        // Never descend through a link from a previous editor state. Convert each
+        // parent into a real directory before handling its children.
+        for path in directories.sorted(by: { $0.count < $1.count }) {
+            try run.checkCancellation()
+            let staged = location(path, in: root)
+            let kind = itemType(staged)
+            if kind != .typeDirectory {
+                if kind != nil { try files.removeItem(at: staged) }
+                try files.createDirectory(at: staged, withIntermediateDirectories: false)
+            }
+            guard let originalRoot else { continue }
+            let folder = location(path, in: originalRoot)
+            // URL.resourceValues can cache an old timestamp for the lifetime of a watch.
+            let date = (try? files.attributesOfItem(atPath: folder.path)[.modificationDate]) as? Date
+            dates[path] = date
+            if !changedPaths, kind == .typeDirectory, let date, date == directoryDates[path] { continue }
+            let disk = try date == nil ? [] : Set(files.contentsOfDirectory(atPath: folder.path))
+            let entries = try Set(files.contentsOfDirectory(atPath: staged.path))
+            for name in disk.union(entries) {
+                try run.checkCancellation()
+                let child = path + [name]
+                if directories.contains(child) || sources[child] != nil { continue }
+                let link = staged.appendingPathComponent(name, isDirectory: false)
+                let mirror = disk.contains(name) && !child.elementsEqual(output)
+                    && !(path.isEmpty && name == BuildArtifactStore.folderName)
+                if entries.contains(name) {
+                    if mirror && itemType(link) == .typeSymbolicLink { continue }
+                    try files.removeItem(at: link)
+                    changed = true
+                }
+                if mirror {
+                    try files.createSymbolicLink(at: link, withDestinationURL: folder.appendingPathComponent(name))
+                    changed = true
+                }
+            }
+        }
+        // Publish the main buffer last. Touch it when only a dependency changed
+        // so watch also sees newly introduced or previously missing inputs.
+        for (path, text) in sources where path != mainPath {
+            try run.checkCancellation()
+            if try write(text, at: path) { changed = true }
+        }
+        try run.checkCancellation()
+        if try !write(source, at: mainPath), changed || force {
+            guard utimensat(AT_FDCWD, input.path, nil, AT_SYMLINK_NOFOLLOW) == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+        }
+        previous = sources
+        directoryDates = dates
+    }
+
+    func originalPaths(in log: String) -> String {
+        guard let originalRoot else {
+            return log.replacingOccurrences(of: input.path, with: "<stdin>")
+                .replacingOccurrences(of: "Untitled.typ:", with: "<stdin>:")
+        }
+        return log.replacingOccurrences(of: root.resolvingSymlinksInPath().path, with: originalRoot.path)
+            .replacingOccurrences(of: root.path, with: originalRoot.path)
+    }
+
+    private func location(_ path: [String], in base: URL) -> URL {
+        path.isEmpty ? base : base.appendingPathComponent(path.joined(separator: "/"), isDirectory: false)
+    }
+
+    private func itemType(_ url: URL) -> FileAttributeType? {
+        (try? files.attributesOfItem(atPath: url.path)[.type]) as? FileAttributeType
+    }
+
+    private func write(_ text: String, at path: [String]) throws -> Bool {
+        let url = location(path, in: root)
+        let kind = itemType(url)
+        if kind == .typeRegular, previous[path]?.utf8.elementsEqual(text.utf8) == true { return false }
+        if kind != nil && kind != .typeRegular { try files.removeItem(at: url) }
+        try Data(text.utf8).write(to: url, options: .atomic)
+        return true
+    }
+}
+
 private struct ProjectOverlay {
     let root: URL
     let mainPath: [String]
     let sources: [[String]: String]
 
-    init?(source: String, fileURL: URL?, root: URL?, unsavedSources: [URL: String]) {
-        guard !unsavedSources.isEmpty, let fileURL else { return nil }
+    init?(source: String, fileURL: URL?, root: URL?, unsavedSources: [URL: String], preserveNestedInput: Bool) {
+        guard !unsavedSources.isEmpty || preserveNestedInput, let fileURL else { return nil }
         let root = (root ?? fileURL.deletingLastPathComponent()).resolvingSymlinksInPath().standardizedFileURL
-        let rootPath = root.pathComponents
-
-        func relativePath(_ url: URL) -> [String]? {
-            guard url.isFileURL else { return nil }
-            let path = url.resolvingSymlinksInPath().standardizedFileURL.pathComponents
-            guard path.count > rootPath.count, path.starts(with: rootPath) else { return nil }
-            return Array(path.dropFirst(rootPath.count))
-        }
-
-        guard let mainPath = relativePath(fileURL) else { return nil }
+        guard let mainPath = projectPath(fileURL, in: root) else { return nil }
         var sources: [[String]: String] = [:]
         for (url, buffer) in unsavedSources {
-            if let path = relativePath(url), path != mainPath {
+            if let path = projectPath(url, in: root), path != mainPath {
                 sources[path] = buffer
             }
         }
-        guard !sources.isEmpty else { return nil }
+        guard !sources.isEmpty || (preserveNestedInput && mainPath.count > 1) else { return nil }
         sources[mainPath] = source
         self.root = root
         self.mainPath = mainPath
@@ -364,7 +515,7 @@ private struct ProjectOverlay {
 }
 
 // Cancellation shares the lock with launch so a cancellation cannot miss a running child.
-private final class CompilationRun: @unchecked Sendable {
+final class CompilationRun: @unchecked Sendable {
     private let lock = NSLock()
     private var process: Process?
     private var cancelled = false

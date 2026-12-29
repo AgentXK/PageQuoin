@@ -12,7 +12,7 @@ final class PreviewPDFView: PDFView {
         let lineMidY: CGFloat
     }
 
-    struct TabViewport {
+    struct TabViewport: Equatable {
         fileprivate let documentID: ObjectIdentifier?
         fileprivate let clipBounds: CGRect
         fileprivate let position: ReadingPosition
@@ -32,6 +32,9 @@ final class PreviewPDFView: PDFView {
     private var sourceHighlight: (page: PDFPage, bounds: CGRect, view: PDFSourceLineHighlightView)?
     private var pendingReadingPosition: ReadingPosition?
     private var pendingTabViewport: TabViewport?
+    private var pendingTiles: [ObjectIdentifier: [CGRect]] = [:]
+    private var frameReady: (() -> Void)?
+    private var revealTask: Task<Void, Never>?
     private lazy var darkPageFilter: CIFilter = {
         let filter = CIFilter.colorMatrix()
         // Reverse luminance while retaining some chroma so figures keep their hues.
@@ -73,7 +76,7 @@ final class PreviewPDFView: PDFView {
 
         // The inner PDFKit views normally receive these events first.
         eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .leftMouseDown]) { [weak self] event in
-            guard let self else { return event }
+            guard let self, frameReady == nil else { return event }
             let handled = event.type == .scrollWheel ? handleWheelZoom(event) : handleSourceJump(event)
             return handled ? nil : event
         }
@@ -89,6 +92,7 @@ final class PreviewPDFView: PDFView {
     deinit {
         if let eventMonitor { NSEvent.removeMonitor(eventMonitor) }
         clearHighlightTask?.cancel()
+        revealTask?.cancel()
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -131,6 +135,76 @@ final class PreviewPDFView: PDFView {
         }
     }
 
+    // PDFKit paints pages in tiles on background threads. Keep this view behind
+    // the previous one until the visible area is drawn at the requested zoom.
+    func prepareLivePreview(_ replacement: PDFDocument, viewport: TabViewport,
+                            ready: @escaping () -> Void) {
+        cancelLivePreview()
+        // Set the zoom before assigning the document so PDFKit doesn't start
+        // rendering a lower-resolution set of tiles for the first update.
+        restoreScale(viewport)
+        frameReady = ready
+        isHidden = false
+        document = replacement
+        restoreTabViewport(viewport)
+        layoutSubtreeIfNeeded()
+        let clip = documentView?.enclosingScrollView?.contentView
+        let region = clip.map { convert($0.bounds, from: $0) } ?? bounds
+        // visiblePages can still refer to page one immediately after restoring
+        // a scrolled view. Use the actual viewport edges in the continuous layout.
+        let anchor = min(viewport.position.pageIndex, replacement.pageCount - 1)
+        var first = anchor
+        var last = anchor
+        for y in [region.minY, region.maxY] {
+            guard let edge = page(for: CGPoint(x: region.midX, y: y), nearest: true) else { continue }
+            let index = replacement.index(for: edge)
+            guard (0..<replacement.pageCount).contains(index) else { continue }
+            first = min(first, index)
+            last = max(last, index)
+        }
+        for index in first...last {
+            guard let page = replacement.page(at: index) else { continue }
+            let area = convert(region, to: page).intersection(page.bounds(for: displayBox))
+            if !area.isEmpty { pendingTiles[ObjectIdentifier(page)] = [area] }
+        }
+        // Cached pages and some PDFKit versions may omit draw callbacks.
+        scheduleReveal(after: .milliseconds(500))
+    }
+
+    func cancelLivePreview() {
+        revealTask?.cancel()
+        revealTask = nil
+        frameReady = nil
+        pendingTiles.removeAll()
+    }
+
+    override func drawPagePost(_ page: PDFPage, to context: CGContext) {
+        super.drawPagePost(page, to: context)
+        let id = ObjectIdentifier(page)
+        let tile = context.boundingBoxOfClipPath
+        let scale = hypot(context.ctm.a, context.ctm.b)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let remaining = pendingTiles[id], let window,
+                  abs(scale - scaleFactor * window.backingScaleFactor) < 0.01 else { return }
+            let uncovered = remaining.flatMap { $0.subtracting(tile) }
+            pendingTiles[id] = uncovered.isEmpty ? nil : uncovered
+            if pendingTiles.isEmpty {
+                // Allow the last tile to reach the compositing layer before the swap.
+                scheduleReveal(after: .milliseconds(32))
+            }
+        }
+    }
+
+    private func scheduleReveal(after delay: Duration) {
+        revealTask?.cancel()
+        revealTask = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let self, let ready = frameReady else { return }
+            cancelLivePreview()
+            ready()
+        }
+    }
+
     func captureTabViewport() -> TabViewport? {
         captureViewport(matchText: false)
     }
@@ -168,13 +242,17 @@ final class PreviewPDFView: PDFView {
         pendingTabViewport = nil
     }
 
+    private func restoreScale(_ viewport: TabViewport) {
+        if autoScales != viewport.autoScales { autoScales = viewport.autoScales }
+        if !viewport.autoScales && scaleFactor != viewport.scale { scaleFactor = viewport.scale }
+    }
+
     private func restoreTabViewportIfVisible() {
         guard let viewport = pendingTabViewport, let document, window != nil,
               !isHiddenOrHasHiddenAncestor, !bounds.isEmpty else { return }
         pendingTabViewport = nil
         pendingReadingPosition = nil
-        if autoScales != viewport.autoScales { autoScales = viewport.autoScales }
-        if !viewport.autoScales && scaleFactor != viewport.scale { scaleFactor = viewport.scale }
+        restoreScale(viewport)
         layoutSubtreeIfNeeded()
         if ObjectIdentifier(document) == viewport.documentID,
            abs(scaleFactor - viewport.scale) < 0.0001,
@@ -447,6 +525,21 @@ final class PreviewPDFView: PDFView {
         bounds.origin.y += anchorAfterZoom.y - pointer.y
         clip.scroll(to: clip.constrainBoundsRect(bounds).origin)
         scrollView.reflectScrolledClipView(clip)
+    }
+}
+
+private extension CGRect {
+    // Keep the uncovered strips disjoint. A bounding union of two opposite
+    // corner tiles would incorrectly mark the whole page as ready.
+    func subtracting(_ tile: CGRect) -> [CGRect] {
+        let overlap = intersection(tile)
+        guard !overlap.isEmpty else { return [self] }
+        return [
+            CGRect(x: minX, y: minY, width: width, height: overlap.minY - minY),
+            CGRect(x: minX, y: overlap.maxY, width: width, height: maxY - overlap.maxY),
+            CGRect(x: minX, y: overlap.minY, width: overlap.minX - minX, height: overlap.height),
+            CGRect(x: overlap.maxX, y: overlap.minY, width: maxX - overlap.maxX, height: overlap.height)
+        ].filter { $0.width > 0.01 && $0.height > 0.01 }
     }
 }
 

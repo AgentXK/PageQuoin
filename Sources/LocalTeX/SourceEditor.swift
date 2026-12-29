@@ -33,6 +33,7 @@ final class SourceEditorController: NSViewController, NSTextViewDelegate {
         get { textView.usesLaTeXSyntax }
         set { textView.usesLaTeXSyntax = newValue }
     }
+    var usesTypstSyntax = false
 
     var source: String {
         get { textView.string }
@@ -213,6 +214,8 @@ final class SourceEditorController: NSViewController, NSTextViewDelegate {
             selectedLines.insert(integersIn: first...last)
         }
 
+        let marker = usesTypstSyntax ? "//" : "%"
+        let markerLength = marker.utf16.count
         let includeEmptyLines = selectedLines.count == 1
         let prefixes = selectedLines.compactMap { line -> (offset: Int, end: Int, commented: Bool)? in
             let start = lineStarts.offsets[line]
@@ -225,15 +228,18 @@ final class SourceEditorController: NSViewController, NSTextViewDelegate {
                 offset += 1
             }
             if offset == end && !includeEmptyLines { return nil }
-            return (offset, end, offset < end && source.character(at: offset) == 0x25)
+            let commented = offset + markerLength <= end
+                && source.substring(with: NSRange(location: offset, length: markerLength)) == marker
+            return (offset, end, commented)
         }
         let uncomment = prefixes.allSatisfy(\.commented)
         let edits = prefixes.map { prefix in
-            let removeSpace = uncomment && prefix.offset + 1 < prefix.end
-                && source.character(at: prefix.offset + 1) == 0x20
+            let afterMarker = prefix.offset + markerLength
+            let removeSpace = uncomment && afterMarker < prefix.end && source.character(at: afterMarker) == 0x20
+            let removalLength = uncomment ? markerLength + (removeSpace ? 1 : 0) : 0
             return SourceTextEdit(
-                range: NSRange(location: prefix.offset, length: uncomment ? (removeSpace ? 2 : 1) : 0),
-                replacement: uncomment ? "" : "% "
+                range: NSRange(location: prefix.offset, length: removalLength),
+                replacement: uncomment ? "" : marker + " "
             )
         }
         guard !edits.isEmpty else { return }
@@ -340,7 +346,7 @@ final class SourceEditorController: NSViewController, NSTextViewDelegate {
     }
 
     private func scheduleHighlighting() {
-        guard usesLaTeXSyntax else { return }
+        guard usesLaTeXSyntax || usesTypstSyntax else { return }
         highlightTask?.cancel()
         highlightTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(65))
@@ -357,6 +363,19 @@ final class SourceEditorController: NSViewController, NSTextViewDelegate {
 
         // Temporary colors leave the source, undo history and clipboard text intact.
         layoutManager.removeTemporaryAttribute(.foregroundColor, forCharacterRange: fullRange)
+        if usesTypstSyntax {
+            TypstSyntax.enumerate(in: contents) { kind, range in
+                let color: NSColor
+                switch kind {
+                case .comment: color = AppPalette.syntaxComment
+                case .math: color = AppPalette.syntaxMath
+                case .command, .heading: color = AppPalette.syntaxCommand
+                case .argument: color = AppPalette.syntaxArgument
+                }
+                layoutManager.addTemporaryAttribute(.foregroundColor, value: color, forCharacterRange: range)
+            }
+            return
+        }
         Self.tokens.enumerateMatches(in: contents, range: fullRange) { match, _, _ in
             guard let match else { return }
             let group = (1..<match.numberOfRanges).first { match.range(at: $0).location != NSNotFound }

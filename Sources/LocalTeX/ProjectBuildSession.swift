@@ -27,9 +27,13 @@ final class ProjectBuildSession {
     private weak var untitledDocument: TeXDocument?
     private let root: URL?
     let target: URL?
+    let isTypst: Bool
+    var engineName: String { isTypst ? "Typst" : "Tectonic" }
+    var isLivePreview: Bool { isTypst && automatic }
 
     private var compileTask: Task<Void, Never>?
     private var automaticTask: Task<Void, Never>?
+    private var watcher: TypstWatcher?
     private var compileAgain = false
     private var revision = 0
     private var sharedPreviewVersion: BuildArtifactStore.SharedPreview?
@@ -45,8 +49,10 @@ final class ProjectBuildSession {
     private init(root: URL?, target: URL?, untitledDocument: TeXDocument? = nil) {
         self.root = root
         self.target = target
+        isTypst = target.map { ProjectFileKind.detect(for: $0) == .typst } ?? (untitledDocument?.kind == .typst)
+        automatic = isTypst
         if let target {
-            automatic = UserDefaults.standard.dictionary(forKey: Self.autoKey)?[target.path] as? Bool ?? false
+            automatic = UserDefaults.standard.dictionary(forKey: Self.autoKey)?[target.path] as? Bool ?? isTypst
         } else {
             self.untitledDocument = untitledDocument
         }
@@ -55,6 +61,7 @@ final class ProjectBuildSession {
     deinit {
         automaticTask?.cancel()
         compileTask?.cancel()
+        watcher?.stop()
     }
 
     static func shared(root: URL?, target: URL) -> ProjectBuildSession {
@@ -81,42 +88,54 @@ final class ProjectBuildSession {
         return file.pathComponents.count > components.count && file.pathComponents.starts(with: components)
     }
 
-    static func mainFile(in folder: URL?) -> URL? {
+    static func mainFile(in folder: URL?, for source: URL? = nil) -> URL? {
         guard let folder else { return nil }
-        return selectedMainFile(in: folder) ?? automaticMainFile(in: folder)
+        return selectedMainFile(in: folder) ?? automaticMainFile(in: folder, for: source)
     }
 
     static func selectedMainFile(in folder: URL) -> URL? {
         let root = normalized(folder)
         let shared = SharedProjectStore()
         if let selection = shared.mainSelection(for: root) {
-            return selection.selectedMain.flatMap { texFile(root.appendingPathComponent($0), in: root) }
+            return selection.selectedMain.flatMap { buildSource(root.appendingPathComponent($0), in: root) }
         }
         guard shared.usesDefaultDirectory,
               let saved = UserDefaults.standard.dictionary(forKey: mainKey)?[root.path] as? String,
-              let file = texFile(URL(fileURLWithPath: saved), in: root) else { return nil }
+              let file = buildSource(URL(fileURLWithPath: saved), in: root) else { return nil }
         try? shared.saveMain(file, in: root, ifMissing: true)
         return file
     }
 
-    static func automaticMainFile(in folder: URL) -> URL? {
+    static func automaticMainFile(in folder: URL, for source: URL? = nil) -> URL? {
         let root = normalized(folder)
-        return texFile(root.appendingPathComponent("main.tex"), in: root)
-            ?? topLevelTeXFiles(in: root).first(where: declaresDocumentClass)
+        let kind = source.flatMap(ProjectFileKind.detect(for:))
+        if kind == .typst {
+            return buildSource(root.appendingPathComponent("main.typ"), in: root)
+                ?? source.flatMap { buildSource($0, in: root) }
+        }
+        if let main = buildSource(root.appendingPathComponent("main.tex"), in: root) { return main }
+        let files = topLevelBuildSources(in: root)
+        if let main = files.first(where: { ProjectFileKind.detect(for: $0) == .latex && declaresDocumentClass($0) }) {
+            return main
+        }
+        guard kind != .latex else { return nil }
+        let typstFiles = files.filter { ProjectFileKind.detect(for: $0) == .typst }
+        return typstFiles.first { $0.lastPathComponent.lowercased() == "main.typ" }
+            ?? (typstFiles.count == 1 ? typstFiles.first : nil)
     }
 
-    static func topLevelTeXFiles(in folder: URL) -> [URL] {
+    static func topLevelBuildSources(in folder: URL) -> [URL] {
         let root = normalized(folder)
         let files = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isRegularFileKey],
                                                                  options: .skipsHiddenFiles)
-        let sources = Set((files ?? []).compactMap { texFile($0, in: root) })
+        let sources = Set((files ?? []).compactMap { buildSource($0, in: root) })
         return sources.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
     }
 
     @discardableResult
     static func setMainFile(_ file: URL?, in folder: URL) -> Bool {
         let root = normalized(folder)
-        let selected = file.flatMap { texFile($0, in: root) }
+        let selected = file.flatMap { buildSource($0, in: root) }
         guard file == nil || selected != nil else { return false }
         let shared = SharedProjectStore()
         do { try shared.saveMain(selected, in: root) }
@@ -128,10 +147,10 @@ final class ProjectBuildSession {
         return true
     }
 
-    private static func texFile(_ url: URL, in root: URL) -> URL? {
-        guard ProjectFileKind.detect(for: url) == .latex else { return nil }
+    private static func buildSource(_ url: URL, in root: URL) -> URL? {
+        guard let kind = ProjectFileKind.detect(for: url), kind.isBuildSource else { return nil }
         let file = normalized(url)
-        guard contains(file, in: root), ProjectFileKind.detect(for: file) == .latex,
+        guard contains(file, in: root), ProjectFileKind.detect(for: file) == kind,
               (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { return nil }
         return file
     }
@@ -165,11 +184,13 @@ final class ProjectBuildSession {
         return sources
     }
 
-    static func sourceDidChange(in document: TeXDocument?, primary: ProjectBuildSession?) {
-        primary?.sourceDidChange()
+    static func sourceDidChange(in document: TeXDocument?, primary: ProjectBuildSession?, liveOnly: Bool = false) {
+        if !liveOnly || primary?.isLivePreview == true { primary?.sourceDidChange() }
         guard let url = document?.fileURL, let sessions = sessions.objectEnumerator() else { return }
         let file = normalized(url)
         for case let session as ProjectBuildSession in sessions.allObjects {
+            if liveOnly && !session.isLivePreview { continue }
+            if let kind = document?.kind, kind.isBuildSource, session.isTypst != (kind == .typst) { continue }
             if session !== primary, let root = session.root, contains(file, in: root) {
                 session.sourceDidChange()
             }
@@ -186,14 +207,16 @@ final class ProjectBuildSession {
     func attach(_ workspace: WorkspaceController) {
         workspaces.add(workspace)
         workspace.buildDidChange(self)
+        if isLivePreview && watcher == nil { updateWatch() }
     }
 
     func detach(_ workspace: WorkspaceController) {
         workspaces.remove(workspace)
+        if workspaces.allObjects.isEmpty { stopWatch() }
     }
 
     func refreshSharedPreview() {
-        guard !isBuilding, let target,
+        guard watcher == nil, !isBuilding, let target,
               let saved = BuildArtifactStore.shared.sharedPreview(target: target),
               saved != sharedPreviewVersion,
               let data = try? Data(contentsOf: saved.url, options: .mappedIfSafe),
@@ -218,7 +241,7 @@ final class ProjectBuildSession {
 
     private func sourceDidChange() {
         revision += 1
-        if phase == .complete {
+        if phase == .complete && !isLivePreview {
             phase = .outdated
             publish()
         }
@@ -229,12 +252,16 @@ final class ProjectBuildSession {
         automatic.toggle()
         if let target {
             var settings = UserDefaults.standard.dictionary(forKey: Self.autoKey) ?? [:]
-            settings[target.path] = automatic ? true : nil
+            if automatic == isTypst { settings.removeValue(forKey: target.path) }
+            else { settings[target.path] = automatic }
             UserDefaults.standard.set(settings, forKey: Self.autoKey)
         }
-        if automatic {
+        if isLivePreview {
+            updateWatch()
+        } else if automatic {
             scheduleBuild()
         } else {
+            stopWatch()
             automaticTask?.cancel()
             automaticTask = nil
             compileAgain = false
@@ -245,46 +272,112 @@ final class ProjectBuildSession {
     private func scheduleBuild() {
         automaticTask?.cancel()
         compileAgain = false
+        // Typst handles compilation and coalescing itself. This short pause only
+        // batches writes to its private input files.
+        let delay = isTypst ? 60 : 1100
         automaticTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(1100))
+            try? await Task.sleep(for: .milliseconds(delay))
             guard !Task.isCancelled, let self else { return }
             automaticTask = nil
-            if compileTask == nil { compile() }
+            if isLivePreview { updateWatch() }
+            else if compileTask == nil { compile() }
             else { compileAgain = true }
         }
     }
 
+    func restartTypstPreview() {
+        guard isLivePreview else { return }
+        stopWatch()
+        updateWatch()
+    }
+
+    func refreshWatchFiles() {
+        if isLivePreview && watcher != nil { scheduleBuild() }
+    }
+
+    private func stopWatch() {
+        guard let watcher else { return }
+        self.watcher = nil
+        watcher.stop()
+        if phase == .building { phase = .stopped }
+    }
+
+    private func updateWatch(force: Bool = false) {
+        guard isLivePreview, !workspaces.allObjects.isEmpty else { return }
+        if compileTask != nil {
+            compileAgain = true
+            return
+        }
+        if watcher == nil {
+            let engine = UserDefaults.standard.string(forKey: AppDelegate.typstPathKey)
+                .map { URL(fileURLWithPath: $0) }
+            watcher = TypstWatcher(target: target, projectRoot: root, engineURL: engine) { [weak self] sender, event, version in
+                guard let self, watcher === sender else { return }
+                switch event {
+                case let .preview(result):
+                    guard version == revision else { return }
+                    finish(result, revision: version)
+                case let .problems(report, issues):
+                    guard version == revision else { return }
+                    phase = .failed
+                    log = report
+                    diagnostics = issues
+                    publish()
+                case let .stopped(error):
+                    stopWatch()
+                    fail(error)
+                }
+            }
+            phase = .building
+            log = "Starting Typst live preview…"
+            publish()
+        }
+        // An editor change can precede NSDocument's change count for the undo group.
+        let buffers = root.map { Self.openSources(in: $0) } ?? [:]
+        let source = target.flatMap { buffers[$0] } ?? untitledDocument?.source
+        watcher?.update(source: source, buffers: buffers, revision: revision, force: force)
+    }
+
     func stopCompilation() {
+        if watcher != nil {
+            toggleAutomatic()
+            return
+        }
         guard phase == .building, let compileTask else { return }
         automaticTask?.cancel()
         automaticTask = nil
         compileAgain = false
         phase = .stopping
-        log = "Stopping Tectonic…"
+        log = "Stopping \(engineName)…"
         compileTask.cancel()
         publish()
     }
 
     func compile() {
         guard compileTask == nil else { return }
+        if isLivePreview {
+            updateWatch(force: true)
+            return
+        }
         automaticTask?.cancel()
         automaticTask = nil
         compileAgain = false
 
         let target = target
         let root = root
-        let unsavedSources = root.map { Self.openSources(in: $0, editedOnly: true) } ?? [:]
+        let unsavedSources = root.map { Self.openSources(in: $0, editedOnly: !isTypst) } ?? [:]
         let source = NSDocumentController.shared.documents
             .compactMap { $0 as? TeXDocument }
             .first { $0.fileURL.map(Self.normalized) == target && target != nil }?.source ?? untitledDocument?.source
-        let engine = UserDefaults.standard.string(forKey: AppDelegate.enginePathKey)
+        let untitledTypst = isTypst && target == nil
+        let engine = UserDefaults.standard.string(forKey: isTypst ? AppDelegate.typstPathKey : AppDelegate.enginePathKey)
             .map { URL(fileURLWithPath: $0) }
         let startRevision = revision
         phase = .building
         diagnostics = []
         exportedPDF = nil
         pdfExportWarning = nil
-        log = "Running Tectonic…"
+        log = "Running \(engineName)…"
         compileTask = Task { [weak self] in
             do {
                 let buffer: String
@@ -302,7 +395,8 @@ final class ProjectBuildSession {
                 }
                 try Task.checkCancellation()
                 let result = try await TectonicCompiler.compile(source: buffer, fileURL: target, engineURL: engine,
-                                                               projectRoot: root, unsavedSources: unsavedSources)
+                                                               projectRoot: root, unsavedSources: unsavedSources,
+                                                               untitledTypst: untitledTypst)
                 try Task.checkCancellation()
                 self?.finish(result, revision: startRevision)
             } catch {
@@ -322,14 +416,18 @@ final class ProjectBuildSession {
     private func finish(_ result: CompilationResult, revision builtRevision: Int) {
         pdfExportWarning = result.pdfExportWarning
         diagnostics = result.diagnostics
-        guard let document = PDFDocument(data: result.pdfData), document.pageCount > 0 else {
-            phase = .failed
-            diagnostics.insert(BuildDiagnostic(severity: .error, message: "Could not open the PDF generated by Tectonic."), at: 0)
-            log = "Could not open the PDF generated by Tectonic.\n\n" + result.log
-            finishBuild()
-            return
+        // Watch can report the same PDF more than once, e.g. after saving a buffer.
+        if !isLivePreview || preview?.data != result.pdfData {
+            guard let document = PDFDocument(data: result.pdfData), document.pageCount > 0 else {
+                phase = .failed
+                let message = "Could not open the PDF generated by \(engineName)."
+                diagnostics.insert(BuildDiagnostic(severity: .error, message: message), at: 0)
+                log = message + "\n\n" + result.log
+                finishBuild()
+                return
+            }
+            preview = Preview(data: result.pdfData, document: document, syncTeX: result.syncTeX)
         }
-        preview = Preview(data: result.pdfData, document: document, syncTeX: result.syncTeX)
         exportedPDF = result.exportedPDF
         log = result.log.isEmpty ? "Build succeeded." : result.log
         if let exportedPDF { log += "\n\nSaved PDF to \(exportedPDF.path)." }
@@ -339,9 +437,9 @@ final class ProjectBuildSession {
     }
 
     private func fail(_ error: Error) {
-        let tectonic = error as? TectonicError
-        let detail = tectonic?.log ?? ""
-        diagnostics = tectonic?.diagnostics ?? []
+        let failure = error as? CompilationError
+        let detail = failure?.log ?? ""
+        diagnostics = failure?.diagnostics ?? []
         if !diagnostics.contains(where: { $0.severity == .error }) {
             diagnostics.insert(BuildDiagnostic(severity: .error, message: error.localizedDescription), at: 0)
         }
@@ -353,7 +451,10 @@ final class ProjectBuildSession {
     private func finishBuild() {
         compileTask = nil
         publish()
-        if compileAgain && automatic { compile() }
+        if compileAgain && automatic {
+            compileAgain = false
+            compile()
+        }
     }
 
     private func publish() {

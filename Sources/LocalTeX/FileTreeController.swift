@@ -298,7 +298,7 @@ final class FileTreeController: NSViewController, NSOutlineViewDataSource, NSOut
     private func contextMenu(for row: Int) -> NSMenu {
         let menu = NSMenu()
         if let entry = entry(at: row) {
-            if entry.kind == .latex, onSetMainFile != nil {
+            if entry.kind?.isBuildSource == true, onSetMainFile != nil {
                 let main = menu.addItem(withTitle: "Set as Main Document", action: #selector(setMainFromMenu(_:)), keyEquivalent: "")
                 main.target = self
                 main.representedObject = entry.url
@@ -344,7 +344,7 @@ final class FileTreeController: NSViewController, NSOutlineViewDataSource, NSOut
     }
 
     private func isMainFile(_ entry: Entry) -> Bool {
-        entry.kind == .latex && entry.url.standardizedFileURL.path == mainFile?.path
+        entry.kind?.isBuildSource == true && entry.url.standardizedFileURL.path == mainFile?.path
     }
 
     private func entry(at row: Int) -> Entry? {

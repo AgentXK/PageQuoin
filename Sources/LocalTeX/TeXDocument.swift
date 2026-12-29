@@ -73,7 +73,7 @@ final class TeXDocument: NSDocument {
     nonisolated override func read(from data: Data, ofType typeName: String) throws {
         let kind = ProjectFileKind(rawValue: typeName) ?? .text
         switch kind {
-        case .latex, .text:
+        case .latex, .typst, .text:
             guard let decoded = ProjectTextEncoding.decode(data) else {
                 throw CocoaError(.fileReadInapplicableStringEncoding, userInfo: [
                     NSLocalizedDescriptionKey: "The file could not be read as UTF-8 or as UTF-16 or UTF-32 with a byte order mark."
@@ -137,7 +137,12 @@ final class TeXDocument: NSDocument {
     }
 
     override func fileNameExtension(forType typeName: String, saveOperation: SaveOperationType) -> String? {
-        fileURL?.pathExtension ?? (kind == .latex ? "tex" : "txt")
+        if let fileURL { return fileURL.pathExtension }
+        switch kind {
+        case .latex: return "tex"
+        case .typst: return "typ"
+        default: return "txt"
+        }
     }
 
     override func makeWindowControllers() {

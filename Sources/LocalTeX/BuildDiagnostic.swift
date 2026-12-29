@@ -17,6 +17,39 @@ struct BuildDiagnostic: Hashable, Sendable {
     var source: Source? = nil
 }
 
+struct TypstDiagnostics {
+    let target: URL?
+    let root: URL
+
+    func parse(output: String) -> [BuildDiagnostic] {
+        let root = root.standardizedFileURL.resolvingSymlinksInPath()
+        return output.split(whereSeparator: \.isNewline).compactMap { text in
+            if let match = text.wholeMatch(of: #/(error|warning):\s+(.+)/#) {
+                return BuildDiagnostic(severity: match.1 == "error" ? .error : .warning, message: String(match.2))
+            }
+            guard let match = text.wholeMatch(of: #/(.+?):([0-9]+):([0-9]+):\s+(error|warning):\s+(.+)/#),
+                  let line = Int(match.2), line > 0 else { return nil }
+            var name = String(match.1)
+            var source: BuildDiagnostic.Source?
+            if name == "<stdin>" {
+                name = target?.lastPathComponent ?? "Untitled"
+                source = .init(file: target, line: line)
+            } else if !name.utf8.contains(0) {
+                let file = URL(fileURLWithPath: name, relativeTo: root).standardizedFileURL.resolvingSymlinksInPath()
+                let path = file.pathComponents
+                if path.count > root.pathComponents.count, path.starts(with: root.pathComponents),
+                   (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+                   ProjectFileKind.detect(for: file)?.isEditable == true {
+                    name = path.dropFirst(root.pathComponents.count).joined(separator: "/")
+                    source = .init(file: file, line: line)
+                }
+            }
+            return BuildDiagnostic(severity: match.4 == "error" ? .error : .warning, message: String(match.5),
+                                   location: "\(name):\(line):\(match.3)", source: source)
+        }
+    }
+}
+
 struct TectonicDiagnostics {
     private struct Origin {
         let name: String

@@ -3,15 +3,17 @@ import UniformTypeIdentifiers
 
 enum ProjectFileKind: String {
     case latex = "org.tug.tex"
+    case typst = "org.pagequoin.typst-source"
     case text = "public.plain-text"
     case image = "public.image"
     case pdf = "com.adobe.pdf"
 
-    var isEditable: Bool { self == .latex || self == .text }
+    var isBuildSource: Bool { self == .latex || self == .typst }
+    var isEditable: Bool { isBuildSource || self == .text }
 
     var symbol: String {
         switch self {
-        case .latex, .text: "doc.text"
+        case .latex, .typst, .text: "doc.text"
         case .image: "photo"
         case .pdf: "doc.richtext"
         }
@@ -21,6 +23,7 @@ enum ProjectFileKind: String {
         guard url.isFileURL else { return nil }
         let ext = url.pathExtension.lowercased()
         if ext == "tex" || ext == "ltx" { return .latex }
+        if ext == "typ" { return .typst }
         if ext.isEmpty { return .text }
         guard let type = UTType(filenameExtension: ext), !type.isDynamic else { return .text }
         if type.conforms(to: .pdf) { return .pdf }

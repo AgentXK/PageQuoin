@@ -76,12 +76,24 @@ final class TexOutlineController: NSViewController, NSOutlineViewDataSource, NSO
     }
 
     func update(source: @escaping () -> ProjectOutline?) {
+        scheduleUpdate {
+            let snapshot = source()
+            return { snapshot?.headings() ?? [] }
+        }
+    }
+
+    func updateTypst(source: String, file: URL?) {
+        scheduleUpdate {
+            { TypstSyntax.headings(in: source, file: file) }
+        }
+    }
+
+    private func scheduleUpdate(_ snapshot: @escaping () -> @Sendable () -> [TeXOutlineHeading]) {
         updateTask?.cancel()
         updateTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(160))
             guard !Task.isCancelled else { return }
-            let snapshot = source()
-            let worker = Task.detached(priority: .utility) { snapshot?.headings() ?? [] }
+            let worker = Task.detached(priority: .utility, operation: snapshot())
             let headings = await withTaskCancellationHandler {
                 await worker.value
             } onCancel: {

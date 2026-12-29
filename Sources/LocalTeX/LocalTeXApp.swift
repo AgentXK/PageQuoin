@@ -29,6 +29,7 @@ enum LocalTeXApp {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenuDelegate {
     static let enginePathKey = "TectonicExecutable"
+    static let typstPathKey = "TypstExecutable"
 
     private enum Appearance: String, CaseIterable {
         case system = "System"
@@ -219,6 +220,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 if let directory = workspace.projectDirectory { document.workspace?.useProjectDirectory(directory) }
                 document.showWindows()
             }
+        } catch {
+            NSApp.presentError(error)
+        }
+    }
+
+    @objc private func newTypstDocument(_ sender: Any?) {
+        let documents = NSDocumentController.shared
+        do {
+            let type = ProjectFileKind.typst.rawValue
+            let document = try documents.makeUntitledDocument(ofType: type)
+            try document.read(from: Data("= Hello, Typst!\n\nStart writing here.\n".utf8), ofType: type)
+            documents.addDocument(document)
+            document.showWindows()
         } catch {
             NSApp.presentError(error)
         }
@@ -506,15 +520,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     @objc private func findInPDF(_ sender: Any?) { workspace?.findInPDF() }
 
-    @objc private func chooseEngine(_ sender: Any?) {
+    @objc private func chooseEngine(_ sender: NSMenuItem) {
+        guard let key = sender.representedObject as? String else { return }
+        let typst = key == Self.typstPathKey
+        let name = typst ? "Typst" : "Tectonic"
         let panel = NSOpenPanel()
-        panel.title = "Choose the Tectonic Executable"
+        panel.title = "Choose the \(name) Executable"
         panel.prompt = "Choose"
         panel.showsHiddenFiles = true
-        if let path = UserDefaults.standard.string(forKey: Self.enginePathKey) {
+        if let path = UserDefaults.standard.string(forKey: key) {
             panel.directoryURL = URL(fileURLWithPath: path).deletingLastPathComponent()
         } else {
-            panel.directoryURL = TectonicCompiler.findEngine()?.deletingLastPathComponent()
+            panel.directoryURL = TectonicCompiler.findEngine(typst: typst)?.deletingLastPathComponent()
         }
         let window = NSApp.mainWindow
         Task {
@@ -530,7 +547,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                   !isDirectory.boolValue, FileManager.default.isExecutableFile(atPath: url.path) else {
                 let alert = NSAlert()
                 alert.messageText = "The selected file cannot be run"
-                alert.informativeText = "Choose an executable Tectonic binary."
+                alert.informativeText = "Choose an executable \(name) binary."
                 if let window {
                     _ = await alert.beginSheetModal(for: window)
                 } else {
@@ -538,12 +555,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 }
                 return
             }
-            UserDefaults.standard.set(url.path, forKey: Self.enginePathKey)
+            UserDefaults.standard.set(url.path, forKey: key)
+            if typst { workspace?.restartTypstPreview() }
         }
     }
 
-    @objc private func resetEngine(_ sender: Any?) {
-        UserDefaults.standard.removeObject(forKey: Self.enginePathKey)
+    @objc private func resetEngine(_ sender: NSMenuItem) {
+        guard let key = sender.representedObject as? String else { return }
+        UserDefaults.standard.removeObject(forKey: key)
+        if key == Self.typstPathKey { workspace?.restartTypstPreview() }
     }
 
     @objc private func chooseAppearance(_ item: NSMenuItem) {
@@ -561,6 +581,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
         if item.action == #selector(toggleAutoCompile(_:)) {
             item.state = workspace?.isAutoCompiling == true ? .on : .off
+            item.title = workspace?.usesTypstCompiler == true ? "Live Preview" : "Auto Compile"
         }
         if item.action == #selector(closeFile(_:)) {
             if let window = auxiliaryKeyWindow {
@@ -586,9 +607,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case #selector(searchProject(_:)), #selector(quickOpen(_:)): workspace?.canSearchProject == true
         case #selector(toggleSidebar(_:)): workspace != nil
         case #selector(toggleLog(_:)), #selector(toggleAutoCompile(_:)): workspace?.hasBuildTarget == true
-        case #selector(toggleComment(_:)), #selector(completeCommand(_:)): workspace?.canUseLaTeXCommands == true
+        case #selector(toggleComment(_:)): workspace?.canToggleComment == true
+        case #selector(completeCommand(_:)): workspace?.canUseLaTeXCommands == true
         case #selector(goToLine(_:)): workspace?.canEditSource == true
-        case #selector(resetEngine(_:)): UserDefaults.standard.string(forKey: Self.enginePathKey) != nil
+        case #selector(resetEngine(_:)):
+            (item.representedObject as? String).flatMap { UserDefaults.standard.string(forKey: $0) } != nil
         default: true
         }
     }
@@ -607,10 +630,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
 
         func add(_ menu: NSMenu, _ title: String, _ action: Selector, _ key: String = "",
-                 target: AnyObject? = nil, modifiers: NSEvent.ModifierFlags = [.command]) {
+                 target: AnyObject? = nil, modifiers: NSEvent.ModifierFlags = [.command],
+                 representedObject: Any? = nil) {
             let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
             item.keyEquivalentModifierMask = modifiers
             item.target = target
+            item.representedObject = representedObject
             menu.addItem(item)
         }
 
@@ -628,6 +653,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
         let file = menu("File")
         add(file, "New", #selector(newFile(_:)), "n", target: self)
+        add(file, "New Typst Document", #selector(newTypstDocument(_:)), target: self)
         add(file, "Open…", #selector(openFile(_:)), "o", target: self)
         add(file, "Quick Open…", #selector(quickOpen(_:)), "p", target: self)
         add(file, "Open Project Folder…", #selector(chooseProject(_:)), "o",
@@ -679,8 +705,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         add(build, "Show Build Files in Finder", #selector(showBuildFiles(_:)), target: self)
         add(build, "Clean Build Files", #selector(cleanBuildFiles(_:)), target: self)
         build.addItem(.separator())
-        add(build, "Choose Tectonic…", #selector(chooseEngine(_:)), target: self)
-        add(build, "Find Tectonic Automatically", #selector(resetEngine(_:)), target: self)
+        for (name, key) in [("Tectonic", Self.enginePathKey), ("Typst", Self.typstPathKey)] {
+            add(build, "Choose \(name)…", #selector(chooseEngine(_:)), target: self, representedObject: key)
+            add(build, "Find \(name) Automatically", #selector(resetEngine(_:)), target: self, representedObject: key)
+        }
 
         let view = menu("View")
         add(view, "Show Sidebar", #selector(toggleSidebar(_:)), "s", target: self, modifiers: [.command, .option])

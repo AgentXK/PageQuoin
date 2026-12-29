@@ -29,7 +29,7 @@ final class OpenedMediaController: NSViewController {
         switch kind {
         case .pdf: view = makePDFView()
         case .image: view = makeImageView()
-        case .latex, .text: view = NSView()
+        case .latex, .typst, .text: view = NSView()
         }
     }
 

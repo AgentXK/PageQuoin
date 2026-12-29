@@ -45,7 +45,8 @@ final class WorkspaceController: NSViewController {
         restingBackground: true, target: self, action: #selector(showProjectSearch(_:)))
     private lazy var logButton = WorkspaceToolbarButton(symbol: "list.bullet.rectangle",
         target: self, action: #selector(toggleLog(_:)))
-    private let pdfView = PreviewPDFView()
+    private var pdfView = PreviewPDFView()
+    private var nextPDFView: PreviewPDFView?
     private lazy var pdfPageNavigator = PDFPageNavigator(pdfView: pdfView)
     private lazy var pdfSearchBar = PDFSearchBar(pdfView: pdfView)
     private let previewPlaceholder = NSView()
@@ -94,6 +95,7 @@ final class WorkspaceController: NSViewController {
     var canZoomOut: Bool { canExport && pdfView.canZoomOut }
     var isSidebarVisible: Bool { !sidebarItem.isCollapsed }
     var isAutoCompiling: Bool { buildSession?.automatic == true }
+    var usesTypstCompiler: Bool { buildSession?.isTypst == true }
     var canSearchProject: Bool { fileTreeRoot != nil }
     var projectDirectory: URL? { fileTreeRoot }
     private(set) var projectMainDocument: URL?
@@ -102,6 +104,7 @@ final class WorkspaceController: NSViewController {
     var projectTabDocumentURLs: [URL] { documentTabs?.documents.compactMap(\.fileURL) ?? [] }
     var hasActiveDocument: Bool { document != nil }
     var canEditSource: Bool { document?.kind.isEditable == true }
+    var canToggleComment: Bool { canUseLaTeXCommands || document?.kind == .typst }
     var canUseLaTeXCommands: Bool {
         guard let document, document.kind.isEditable else { return false }
         if document.kind == .latex { return true }
@@ -135,6 +138,7 @@ final class WorkspaceController: NSViewController {
         let root = NSView()
         view = root
         editor.usesLaTeXSyntax = canUseLaTeXCommands
+        editor.usesTypstSyntax = document?.kind == .typst
 
         for pane in [fileTree, outline] as [NSViewController] {
             let item = NSSplitViewItem(viewController: pane)
@@ -193,14 +197,13 @@ final class WorkspaceController: NSViewController {
         fileTree.onCreateEntry = { [weak self] kind, directory in self?.createProjectEntry(kind, in: directory) }
         fileTree.onOpenFile = { [weak self] url in self?.openProjectFile(url) }
         fileTree.onSetMainFile = { [weak self] url in self?.setMainFile(url) }
-        fileTree.onRefresh = { [weak self] in self?.bindBuildSession() }
+        fileTree.onRefresh = { [weak self] in
+            self?.bindBuildSession()
+            self?.buildSession?.refreshWatchFiles()
+        }
         fileURLObservation = document?.observe(\.fileURL, options: [.old]) { [weak self] _, change in
             let previousURL = change.oldValue ?? nil
             Task { @MainActor in self?.documentLocationChanged(from: previousURL) }
-        }
-        for notification in [Notification.Name.PDFViewScaleChanged, .PDFViewPageChanged] {
-            NotificationCenter.default.addObserver(self, selector: #selector(previewChanged(_:)),
-                                                   name: notification, object: pdfView)
         }
         NotificationCenter.default.addObserver(self, selector: #selector(updatePDFAppearance(_:)),
                                                name: Self.pdfAppearanceDidChange, object: nil)
@@ -464,7 +467,8 @@ final class WorkspaceController: NSViewController {
             let directoryName = directory.lastPathComponent.isEmpty ? directory.path : directory.lastPathComponent
             let location = "The new item will be created in “\(directoryName)”."
             var input = ""
-            var feedback = isFolder ? location : location + " A .tex extension is added if you leave it out."
+            let defaultExtension = usesTypstCompiler ? "typ" : "tex"
+            var feedback = isFolder ? location : location + " A .\(defaultExtension) extension is added if you leave it out."
 
             while view.window === window {
                 let alert = NSAlert()
@@ -495,7 +499,7 @@ final class WorkspaceController: NSViewController {
 
                 var entry = directory.appendingPathComponent(input, isDirectory: isFolder)
                 if !isFolder && entry.pathExtension.isEmpty {
-                    entry.appendPathExtension("tex")
+                    entry.appendPathExtension(defaultExtension)
                 }
                 do {
                     if isFolder {
@@ -737,7 +741,8 @@ final class WorkspaceController: NSViewController {
     }
 
     @objc private func performPreviewBuildAction(_ sender: Any?) {
-        if canStopCompilation { stopCompilation() }
+        if usesTypstCompiler && (isAutoCompiling || canCompile) { toggleAutoCompile() }
+        else if canStopCompilation { stopCompilation() }
         else { compile(sender) }
     }
 
@@ -748,8 +753,12 @@ final class WorkspaceController: NSViewController {
     func compileAtStartup() {
         bindBuildSession()
         guard let main = projectMainDocument, let buildSession, buildSession.target == main,
-              buildSession.phase == .ready else { return }
+              !buildSession.isTypst, buildSession.phase == .ready else { return }
         buildSession.compile()
+    }
+
+    func restartTypstPreview() {
+        buildSession?.restartTypstPreview()
     }
 
     private func sourcePreviewLocation() -> (ProjectBuildSession, SyncTeXMap.PDFLocation)? {
@@ -817,13 +826,13 @@ final class WorkspaceController: NSViewController {
 
     private func bindBuildSession() {
         let folder = fileTreeRoot
-        projectMainDocument = ProjectBuildSession.mainFile(in: folder)
+        projectMainDocument = ProjectBuildSession.mainFile(in: folder, for: documentURL)
         fileTree.setMainFile(projectMainDocument)
         refreshProjectOutline()
         let session: ProjectBuildSession
         if let target = projectMainDocument ?? document.flatMap({ compilationSource(for: $0, in: folder) }) {
             session = ProjectBuildSession.shared(root: folder, target: target)
-        } else if let document, document.kind == .latex && document.fileURL == nil {
+        } else if let document, document.kind.isBuildSource && document.fileURL == nil {
             if let buildSession, buildSession.target == nil { return }
             session = ProjectBuildSession.untitled(document: document)
         } else {
@@ -853,10 +862,10 @@ final class WorkspaceController: NSViewController {
     }
 
     private func compilationSource(for document: TeXDocument, in folder: URL?) -> URL? {
-        if document.kind == .latex { return document.fileURL }
+        if document.kind.isBuildSource { return document.fileURL }
         guard let root = folder.map(ProjectBuildSession.normalized) else { return nil }
         return document.tabs?.documents.lazy.compactMap { candidate -> URL? in
-            guard candidate.kind == .latex, let location = candidate.fileURL else { return nil }
+            guard candidate.kind.isBuildSource, let location = candidate.fileURL else { return nil }
             let file = ProjectBuildSession.normalized(location)
             return ProjectBuildSession.contains(file, in: root) ? file : nil
         }.first
@@ -864,6 +873,10 @@ final class WorkspaceController: NSViewController {
 
     private func refreshProjectOutline() {
         guard isViewLoaded else { return }
+        if document?.kind == .typst {
+            outline.updateTypst(source: editor.source, file: documentURL.map(ProjectBuildSession.normalized))
+            return
+        }
         outline.update { [weak self] in self?.projectOutlineSource() }
     }
 
@@ -880,7 +893,8 @@ final class WorkspaceController: NSViewController {
         let root = ProjectBuildSession.normalized(folder)
         let target = projectMainDocument ?? openOutlineMainFile(in: root)
             ?? document.flatMap { compilationSource(for: $0, in: root) }
-        guard let target, ProjectBuildSession.contains(ProjectBuildSession.normalized(target), in: root) else { return fallback }
+        guard let target, ProjectFileKind.detect(for: target) == .latex,
+              ProjectBuildSession.contains(ProjectBuildSession.normalized(target), in: root) else { return fallback }
         return .project(main: target, root: root, openSources: ProjectBuildSession.openSources(in: root))
     }
 
@@ -925,8 +939,12 @@ final class WorkspaceController: NSViewController {
 
     func closeWorkspace() {
         projectSearch?.dismiss()
-        if document?.isDocumentEdited == true {
-            ProjectBuildSession.sourceDidChange(in: document, primary: buildSession)
+        discardNextPreview()
+        if let document, document.kind.isEditable {
+            // The next watch snapshot must switch closed buffers back to disk,
+            // even when a save or discard left the document clean.
+            ProjectBuildSession.sourceDidChange(in: document, primary: buildSession,
+                                                liveOnly: !document.isDocumentEdited)
         }
         buildSession?.detach(self)
         buildSession = nil
@@ -963,7 +981,7 @@ final class WorkspaceController: NSViewController {
     }
 
     func toggleComment() {
-        if canUseLaTeXCommands { editor.toggleComment() }
+        if canToggleComment { editor.toggleComment() }
     }
 
     func completeCommand() {
@@ -1061,7 +1079,7 @@ final class WorkspaceController: NSViewController {
         }
         if logView.string != session.log {
             showLog(session.log)
-            if session.phase == .failed { setLogVisible(true) }
+            if session.phase == .failed && !session.isLivePreview { setLogVisible(true) }
         }
         updateBuildProblems(session)
         updateStatus(session)
@@ -1070,13 +1088,52 @@ final class WorkspaceController: NSViewController {
     }
 
     private func display(_ preview: ProjectBuildSession.Preview?) {
+        if buildSession?.isLivePreview == true, let preview, let container = pdfView.superview,
+           pdfView.window != nil, !pdfView.isHiddenOrHasHiddenAncestor,
+           let viewport = pdfView.captureTabViewport() {
+            if nextPDFView?.document === preview.document { return }
+            let next = nextPDFView ?? PreviewPDFView()
+            if nextPDFView == nil { configurePreview(next) }
+            nextPDFView = next
+            next.usesDarkAppearance = pdfView.usesDarkAppearance
+            if next.superview == nil {
+                next.frame = pdfView.frame
+                insertPreview(next, in: container, behind: pdfView)
+            }
+            next.prepareLivePreview(preview.document, viewport: viewport) { [weak self] in
+                guard let self, let next = nextPDFView, let current = buildSession?.preview,
+                      current.document === next.document else { return }
+                // Keep any scrolling or zooming that happened during rendering.
+                if let latest = pdfView.captureTabViewport(), latest != viewport {
+                    next.restoreTabViewport(latest)
+                }
+                let focused = (pdfView.window?.firstResponder as? NSView)?.isDescendant(of: pdfView) == true
+                nextPDFView = pdfView
+                pdfView = next
+                pdfPageNavigator.bind(to: next)
+                pdfSearchBar.setPreviewData(current.data, in: next)
+                if focused { next.window?.makeFirstResponder(next) }
+                discardNextPreview()
+                restoreProjectPDFIfReady()
+                updatePreviewControls()
+            }
+            return
+        }
+        discardNextPreview()
         pdfView.replaceDocument(preview?.document)
         previewPlaceholder.isHidden = preview != nil
-        pdfSearchBar.setPreviewData(preview?.data)
+        pdfSearchBar.setPreviewData(preview?.data, in: pdfView)
+    }
+
+    private func discardNextPreview() {
+        guard let next = nextPDFView else { return }
+        next.cancelLivePreview()
+        next.removeFromSuperview()
+        next.document = nil
     }
 
     @objc private func previewChanged(_ notification: Notification) {
-        updatePreviewControls()
+        if notification.object as? PreviewPDFView === pdfView { updatePreviewControls() }
     }
 
     private func updatePreviewControls() {
@@ -1132,7 +1189,7 @@ final class WorkspaceController: NSViewController {
         case .ready:
             (message, symbol, color) = ("Ready", "circle", AppPalette.secondaryText)
         case .building:
-            (message, symbol, color) = ("Compiling with Tectonic…", "arrow.clockwise", AppPalette.accent)
+            (message, symbol, color) = ("Compiling with \(session.engineName)…", "arrow.clockwise", AppPalette.accent)
         case .stopping:
             (message, symbol, color) = ("Stopping compilation…", "stop.circle", AppPalette.secondaryText)
         case .stopped:
@@ -1145,15 +1202,23 @@ final class WorkspaceController: NSViewController {
                 (symbol, color) = ("exclamationmark.circle.fill", AppPalette.warning)
             }
         case .outdated:
-            (message, symbol, color) = ("Source changed · Press ⌘R to update the preview", "circle.dotted", AppPalette.warning)
+            if session.automatic {
+                (message, symbol, color) = ("Updating preview…", "circle.dotted", AppPalette.secondaryText)
+            } else {
+                (message, symbol, color) = ("Source changed · Press ⌘R to update the preview", "circle.dotted", AppPalette.warning)
+            }
         case .failed:
-            message = !canExport ? "Build failed · See the build log" : "Build failed · Showing the last successful PDF"
+            if session.isLivePreview, let issue = session.diagnostics.first(where: { $0.severity == .error }) {
+                message = [issue.location, issue.message, "⌘L for details"].compactMap { $0 }.joined(separator: " · ")
+            } else {
+                message = !canExport ? "Build failed · See the build log" : "Build failed · Showing the last successful PDF"
+            }
             (symbol, color) = ("exclamationmark.circle.fill", AppPalette.error)
         }
         let problemCount = session.diagnostics.count
         let problems = problemCount == 1 ? "1 problem" : "\(problemCount) problems"
         statusLabel.stringValue = [externalFileNotice, message, problemCount > 0 ? problems : nil, session.target?.lastPathComponent,
-                                   session.automatic ? "Auto-compile" : nil,
+                                   session.automatic ? (session.isTypst ? "Live Preview" : "Auto-compile") : nil,
                                    autosaveWarning == nil ? nil : "Autosave failed",
                                    session.pdfExportWarning == nil ? nil : "PDF not saved"]
             .compactMap { $0 }.joined(separator: " · ")
@@ -1284,6 +1349,7 @@ final class WorkspaceController: NSViewController {
     @objc private func updatePDFAppearance(_ notification: Notification? = nil) {
         let isDark = UserDefaults.standard.bool(forKey: Self.pdfDarkAppearanceKey)
         pdfView.usesDarkAppearance = isDark
+        nextPDFView?.usesDarkAppearance = isDark
         let label = isDark ? "Use Light PDF Appearance" : "Use Dark PDF Appearance"
         pdfAppearanceButton.image = NSImage(systemSymbolName: isDark ? "sun.max" : "moon", accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 11, weight: .semibold))
@@ -1292,11 +1358,11 @@ final class WorkspaceController: NSViewController {
         pdfAppearanceButton.setAccessibilityLabel(label)
     }
 
-    private func makePreview() -> NSViewController {
-        let controller = NSViewController()
-        let container = WorkspaceSurface(AppPalette.preview)
-        controller.view = container
-
+    private func configurePreview(_ pdfView: PreviewPDFView) {
+        for notification in [Notification.Name.PDFViewScaleChanged, .PDFViewPageChanged] {
+            NotificationCenter.default.addObserver(self, selector: #selector(previewChanged(_:)),
+                                                   name: notification, object: pdfView)
+        }
         pdfView.displayMode = .singlePageContinuous
         pdfView.backgroundColor = AppPalette.preview
         pdfView.displaysPageBreaks = true
@@ -1306,6 +1372,25 @@ final class WorkspaceController: NSViewController {
         pdfView.maxScaleFactor = 5
         pdfView.isHidden = true
         pdfView.onSourceJump = { [weak self] page, point in self?.showSourceFromPDF(pageIndex: page, point: point) == true }
+    }
+
+    private func insertPreview(_ child: NSView, in container: NSView, behind front: NSView? = nil) {
+        child.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(child, positioned: front == nil ? .above : .below, relativeTo: front)
+        NSLayoutConstraint.activate([
+            child.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            child.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            child.topAnchor.constraint(equalTo: pdfSearchBar.bottomAnchor),
+            child.bottomAnchor.constraint(equalTo: container.bottomAnchor)
+        ])
+    }
+
+    private func makePreview() -> NSViewController {
+        let controller = NSViewController()
+        let container = WorkspaceSurface(AppPalette.preview)
+        controller.view = container
+
+        configurePreview(pdfView)
         pdfSearchBar.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(pdfSearchBar)
         NSLayoutConstraint.activate([
@@ -1313,16 +1398,8 @@ final class WorkspaceController: NSViewController {
             pdfSearchBar.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             pdfSearchBar.topAnchor.constraint(equalTo: container.topAnchor)
         ])
-        for child in [pdfView, previewPlaceholder] {
-            child.translatesAutoresizingMaskIntoConstraints = false
-            container.addSubview(child)
-            NSLayoutConstraint.activate([
-                child.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-                child.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-                child.topAnchor.constraint(equalTo: pdfSearchBar.bottomAnchor),
-                child.bottomAnchor.constraint(equalTo: container.bottomAnchor)
-            ])
-        }
+        insertPreview(pdfView, in: container)
+        insertPreview(previewPlaceholder, in: container)
 
         let emblem = WorkspaceSurface(AppPalette.accentSurface, radius: 16)
         let artwork = NSImageView()
@@ -1425,8 +1502,8 @@ final class WorkspaceController: NSViewController {
         if logModeControl.label(forSegment: 0) != title { logModeControl.setLabel(title, forSegment: 0) }
         let emptyMessage: String
         switch session?.phase {
-        case .building: emptyMessage = "Running Tectonic…"
-        case .stopping: emptyMessage = "Stopping Tectonic…"
+        case .building: emptyMessage = "Running \(session?.engineName ?? "compiler")…"
+        case .stopping: emptyMessage = "Stopping \(session?.engineName ?? "compiler")…"
         case .stopped: emptyMessage = "Compilation stopped."
         case .complete: emptyMessage = "No build problems reported."
         case .outdated: emptyMessage = "Compile to check the current source."
@@ -1539,13 +1616,13 @@ final class WorkspaceController: NSViewController {
         let root = ProjectBuildSession.normalized(folder)
         let menu = NSMenu(title: "Main Document")
         let selected = ProjectBuildSession.selectedMainFile(in: root)
-        let automatic = ProjectBuildSession.automaticMainFile(in: root)
+        let automatic = ProjectBuildSession.automaticMainFile(in: root, for: documentURL)
         let automaticTitle = automatic.map { "Automatic — \($0.lastPathComponent)" } ?? "Automatic"
         let autoItem = menu.addItem(withTitle: automaticTitle, action: #selector(selectMainDocument(_:)), keyEquivalent: "")
         autoItem.target = self
         autoItem.state = selected == nil ? .on : .off
 
-        var candidates = ProjectBuildSession.topLevelTeXFiles(in: root)
+        var candidates = ProjectBuildSession.topLevelBuildSources(in: root)
         if let selected, !candidates.contains(selected) { candidates.append(selected) }
         if !candidates.isEmpty { menu.addItem(.separator()) }
         for file in candidates {
@@ -1556,7 +1633,7 @@ final class WorkspaceController: NSViewController {
             item.state = file == selected ? .on : .off
         }
         menu.addItem(.separator())
-        menu.addItem(withTitle: "Choose Another TeX File…", action: #selector(chooseMainDocument(_:)),
+        menu.addItem(withTitle: "Choose Another File…", action: #selector(chooseMainDocument(_:)),
                      keyEquivalent: "").target = self
         return menu
     }
@@ -1571,12 +1648,12 @@ final class WorkspaceController: NSViewController {
         panel.title = "Choose Main Document"
         panel.prompt = "Set Main Document"
         panel.directoryURL = root
-        panel.allowedContentTypes = ["tex", "ltx"].compactMap { UTType(filenameExtension: $0) }
+        panel.allowedContentTypes = ["tex", "ltx", "typ"].compactMap { UTType(filenameExtension: $0) }
         Task { [weak self] in
             guard await panel.beginSheetModal(for: window) == .OK, let file = panel.url, let self else { return }
             if !setMainFile(file) {
                 let alert = NSAlert()
-                alert.messageText = "Choose a TeX File in This Project"
+                alert.messageText = "Choose a TeX or Typst File in This Project"
                 alert.informativeText = "The main document must be inside the project folder."
                 _ = await alert.beginSheetModal(for: window)
             }
@@ -1607,7 +1684,8 @@ final class WorkspaceController: NSViewController {
     }
 
     private func updateToolbar() {
-        compileButton.update(phase: buildSession?.phase, targetName: buildSession?.target?.lastPathComponent)
+        compileButton.update(phase: buildSession?.phase, targetName: buildSession?.target?.lastPathComponent,
+                             livePreview: usesTypstCompiler ? isAutoCompiling : nil)
         updateSourceJumpButton()
         let name = projectDirectory?.lastPathComponent ?? ""
         projectButton.title = name.isEmpty ? AppIdentity.displayName : name
@@ -1618,7 +1696,7 @@ final class WorkspaceController: NSViewController {
     }
 
     private func updateSourceJumpButton() {
-        sourceJumpButton.isHidden = !canEditSource || workspaceLayout != .split
+        sourceJumpButton.isHidden = !canEditSource || usesTypstCompiler || workspaceLayout != .split
         sourceJumpButton.isEnabled = canShowSourceInPDF
     }
 }
@@ -1683,6 +1761,9 @@ private final class PreviewCompileButton: NSButton {
         .withSymbolConfiguration(.init(pointSize: 10, weight: .semibold))
     private static let stop = NSImage(systemSymbolName: "stop.fill", accessibilityDescription: nil)?
         .withSymbolConfiguration(.init(pointSize: 10, weight: .semibold))
+    private static let pause = NSImage(systemSymbolName: "pause.fill", accessibilityDescription: nil)?
+        .withSymbolConfiguration(.init(pointSize: 10, weight: .semibold))
+    private var showsPause = false
     private var showsStop = false
     var isCompact = false {
         didSet {
@@ -1702,10 +1783,17 @@ private final class PreviewCompileButton: NSButton {
 
     override var intrinsicContentSize: NSSize { NSSize(width: isCompact ? 28 : Self.regularWidth, height: 27) }
 
-    func update(phase: ProjectBuildSession.Phase?, targetName: String?) {
+    func update(phase: ProjectBuildSession.Phase?, targetName: String?, livePreview: Bool? = nil) {
         isEnabled = phase != nil && phase != .stopping
-        showsStop = phase == .building || phase == .stopping
+        showsPause = livePreview == true
+        showsStop = !showsPause && (phase == .building || phase == .stopping)
         switch phase {
+        case _ where showsPause:
+            title = "Live Preview"
+            toolTip = "Pause Typst Live Preview"
+        case _ where livePreview == false && !showsStop:
+            title = "Resume"
+            toolTip = "Resume Typst Live Preview"
         case .building:
             title = "Stop"
             toolTip = "Stop Compilation (⌘.)"
@@ -1736,7 +1824,7 @@ private final class PreviewCompileButton: NSButton {
         ]
         let label = (isCompact ? "" : title) as NSString
         let size = label.size(withAttributes: attributes)
-        let symbol = showsStop ? Self.stop : Self.play
+        let symbol = showsPause ? Self.pause : (showsStop ? Self.stop : Self.play)
         let iconWidth: CGFloat = symbol == nil ? 0 : 11
         let gap: CGFloat = iconWidth > 0 && !isCompact ? 6 : 0
         let start = bounds.midX - (iconWidth + gap + size.width) / 2

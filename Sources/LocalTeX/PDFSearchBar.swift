@@ -72,7 +72,8 @@ final class PDFSearchBar: WorkspaceSurface, NSSearchFieldDelegate {
         searchDocument?.cancelFindString()
     }
 
-    func setPreviewData(_ data: Data?) {
+    func setPreviewData(_ data: Data?, in pdfView: PreviewPDFView) {
+        self.pdfView = pdfView
         self.data = data
         if data == nil { closeSearch(nil) }
         else if !isHidden { startSearch(direction: nil) }

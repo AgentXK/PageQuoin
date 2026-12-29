@@ -59,13 +59,33 @@ cat > "$contents_dir/Info.plist" <<PLIST
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2026.12.7</string>
+    <string>2026.12.29</string>
     <key>CFBundleVersion</key>
-    <string>5</string>
+    <string>6</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>UTImportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key>
+            <string>org.pagequoin.typst-source</string>
+            <key>UTTypeDescription</key>
+            <string>Typst Document</string>
+            <key>UTTypeConformsTo</key>
+            <array>
+                <string>public.plain-text</string>
+            </array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key>
+                <array>
+                    <string>typ</string>
+                </array>
+            </dict>
+        </dict>
+    </array>
     <key>CFBundleDocumentTypes</key>
     <array>
         <dict>
@@ -78,6 +98,20 @@ cat > "$contents_dir/Info.plist" <<PLIST
             <key>LSItemContentTypes</key>
             <array>
                 <string>org.tug.tex</string>
+            </array>
+            <key>NSDocumentClass</key>
+            <string>TeXDocument</string>
+        </dict>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>Typst Document</string>
+            <key>CFBundleTypeRole</key>
+            <string>Editor</string>
+            <key>LSHandlerRank</key>
+            <string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>org.pagequoin.typst-source</string>
             </array>
             <key>NSDocumentClass</key>
             <string>TeXDocument</string>

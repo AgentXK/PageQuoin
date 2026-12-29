@@ -184,7 +184,8 @@ final class ProjectHistory {
                          left: sameCursor ? old?.left ?? 0 : 0, wrapStart: sameCursor ? old?.wrapStart : nil,
                          desktopPosition: position, desktopOnly: desktopOnly ? true : nil)
         }
-        let main = ProjectBuildSession.mainFile(in: directory).flatMap { SharedProjectStore.relativePath($0, in: directory) }
+        let main = ProjectBuildSession.mainFile(in: directory, for: project.activeFile)
+            .flatMap { SharedProjectStore.relativePath($0, in: directory) }
         let active = project.activeFile.flatMap { SharedProjectStore.relativePath($0, in: directory) }
         if !refreshRecency, let previous, previous.main == main, previous.active == active, previous.tabs == tabs,
            previous.desktopWorkspace == project.workspaceState { return true }
@@ -217,9 +218,9 @@ final class ProjectHistory {
                                                                  options: [.skipsHiddenFiles])
         let candidates = (files ?? []).compactMap { projectFile($0, in: directory) }
         return candidates.min { a, b in
-            let aIsLaTeX = ProjectFileKind.detect(for: a) == .latex
-            let bIsLaTeX = ProjectFileKind.detect(for: b) == .latex
-            if aIsLaTeX != bIsLaTeX { return aIsLaTeX }
+            let aIsSource = ProjectFileKind.detect(for: a)?.isBuildSource == true
+            let bIsSource = ProjectFileKind.detect(for: b)?.isBuildSource == true
+            if aIsSource != bIsSource { return aIsSource }
             return a.lastPathComponent.localizedStandardCompare(b.lastPathComponent) == .orderedAscending
         }
     }

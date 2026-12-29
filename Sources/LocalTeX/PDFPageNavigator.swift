@@ -19,7 +19,6 @@ final class PDFPageNavigator: NSView, NSTextFieldDelegate {
     private var currentPage = 1
 
     init(pdfView: PDFView) {
-        self.pdfView = pdfView
         super.init(frame: .zero)
         setAccessibilityIdentifier("PDFPageNavigator")
         configure(first, symbol: "chevron.left.2", label: "First Page", action: #selector(goFirst(_:)))
@@ -45,10 +44,17 @@ final class PDFPageNavigator: NSView, NSTextFieldDelegate {
         for child in [first, previous, next, last, pageLabel, pageField, totalLabel] {
             addSubview(child)
         }
+        bind(to: pdfView)
+    }
+
+    func bind(to pdfView: PDFView) {
         let center = NotificationCenter.default
+        if pageField.currentEditor() != nil { editingDocument = pdfView.document }
         for name in [Notification.Name.PDFViewDocumentChanged, .PDFViewPageChanged] {
+            if let previous = self.pdfView { center.removeObserver(self, name: name, object: previous) }
             center.addObserver(self, selector: #selector(updatePage), name: name, object: pdfView)
         }
+        self.pdfView = pdfView
         updatePage()
     }
 
