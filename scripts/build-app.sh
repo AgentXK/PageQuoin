@@ -19,8 +19,9 @@ if [[ ! -f "$icon_source" ]]; then
     exit 1
 fi
 
-swift build --package-path "$project_dir" --configuration "$configuration" --product LocalTeX >&2
-bin_dir="$(swift build --package-path "$project_dir" --configuration "$configuration" --show-bin-path)"
+build_options=(--package-path "$project_dir" --configuration "$configuration" --triple arm64-apple-macosx13.0)
+swift build "${build_options[@]}" --product LocalTeX >&2
+bin_dir="$(swift build "${build_options[@]}" --show-bin-path)"
 
 staging_dir="$(mktemp -d "$build_dir/$app_name-stage.XXXXXX")"
 trap 'rm -rf -- "$staging_dir"' EXIT
