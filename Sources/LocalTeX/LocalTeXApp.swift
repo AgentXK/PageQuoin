@@ -498,6 +498,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc private func showBuildFiles(_ sender: Any?) { workspace?.showBuildFiles() }
     @objc private func cleanBuildFiles(_ sender: Any?) { workspace?.cleanBuildFiles() }
     @objc private func toggleAutoCompile(_ sender: Any?) { workspace?.toggleAutoCompile() }
+    @objc private func toggleTeXpresso(_ sender: Any?) { workspace?.toggleTeXpresso(sender) }
     @objc private func searchProject(_ sender: Any?) { workspace?.showProjectSearch() }
     @objc private func quickOpen(_ sender: Any?) { workspace?.showQuickOpen() }
     @objc private func toggleComment(_ sender: Any?) { workspace?.toggleComment() }
@@ -523,7 +524,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc private func chooseEngine(_ sender: NSMenuItem) {
         guard let key = sender.representedObject as? String else { return }
         let typst = key == Self.typstPathKey
-        let name = typst ? "Typst" : "Tectonic"
+        let live = key == TeXpressoPreview.pathKey
+        let name = live ? "TeXpresso" : typst ? "Typst" : "Tectonic"
         let panel = NSOpenPanel()
         panel.title = "Choose the \(name) Executable"
         panel.prompt = "Choose"
@@ -531,7 +533,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         if let path = UserDefaults.standard.string(forKey: key) {
             panel.directoryURL = URL(fileURLWithPath: path).deletingLastPathComponent()
         } else {
-            panel.directoryURL = TectonicCompiler.findEngine(typst: typst)?.deletingLastPathComponent()
+            let binary = live ? TeXpressoPreview.findEngine() : TectonicCompiler.findEngine(typst: typst)
+            panel.directoryURL = binary?.deletingLastPathComponent()
         }
         let window = NSApp.mainWindow
         Task {
@@ -555,8 +558,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 }
                 return
             }
+            if live {
+                let supported = await Task.detached { TeXpressoPreview.supportsPreview(url) }.value
+                guard supported else {
+                    let alert = NSAlert()
+                    alert.messageText = "This executable cannot provide an embedded preview"
+                    alert.informativeText = "Choose a headless TeXpresso build with preview protocol 1 and Tectonic support."
+                    if let window { _ = await alert.beginSheetModal(for: window) }
+                    else { alert.runModal() }
+                    return
+                }
+            }
             UserDefaults.standard.set(url.path, forKey: key)
             if typst { workspace?.restartTypstPreview() }
+            else { workspace?.refreshTeXpressoEngine(selected: live) }
         }
     }
 
@@ -564,6 +579,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         guard let key = sender.representedObject as? String else { return }
         UserDefaults.standard.removeObject(forKey: key)
         if key == Self.typstPathKey { workspace?.restartTypstPreview() }
+        else { workspace?.refreshTeXpressoEngine(selected: false) }
     }
 
     @objc private func chooseAppearance(_ item: NSMenuItem) {
@@ -583,6 +599,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             item.state = workspace?.isAutoCompiling == true ? .on : .off
             item.title = workspace?.usesTypstCompiler == true ? "Live Preview" : "Auto Compile"
         }
+        if item.action == #selector(toggleTeXpresso(_:)) {
+            item.state = workspace?.isTeXpressoEnabled == true ? .on : .off
+            return workspace?.canUseTeXpresso == true
+        }
         if item.action == #selector(closeFile(_:)) {
             if let window = auxiliaryKeyWindow {
                 item.title = "Close Window"
@@ -600,7 +620,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case #selector(exportPDF(_:)): workspace?.canExport == true
         case #selector(zoomIn(_:)): workspace?.canZoomIn == true
         case #selector(zoomOut(_:)): workspace?.canZoomOut == true
-        case #selector(fitPDF(_:)): workspace?.canExport == true
+        case #selector(fitPDF(_:)): workspace?.canFitPreview == true
         case #selector(findInDocument(_:)): workspace?.hasPDFFindFocus == true
             || NSApp.target(forAction: #selector(NSResponder.performTextFinderAction(_:))) != nil
         case #selector(findInPDF(_:)): workspace?.canSearchPDF == true
@@ -699,13 +719,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         add(build, "Compile PDF", #selector(compile(_:)), "r", target: self)
         add(build, "Stop Compilation", #selector(stopCompilation(_:)), ".", target: self)
         add(build, "Show Source in PDF", #selector(showSourceInPDF(_:)), "j", target: self, modifiers: [.command, .shift])
+        add(build, "TeXpresso Live Preview", #selector(toggleTeXpresso(_:)), target: self)
         add(build, "Auto Compile", #selector(toggleAutoCompile(_:)), target: self)
         add(build, "Toggle Build Log", #selector(toggleLog(_:)), "l", target: self)
         build.addItem(.separator())
         add(build, "Show Build Files in Finder", #selector(showBuildFiles(_:)), target: self)
         add(build, "Clean Build Files", #selector(cleanBuildFiles(_:)), target: self)
         build.addItem(.separator())
-        for (name, key) in [("Tectonic", Self.enginePathKey), ("Typst", Self.typstPathKey)] {
+        for (name, key) in [("Tectonic", Self.enginePathKey), ("TeXpresso", TeXpressoPreview.pathKey), ("Typst", Self.typstPathKey)] {
             add(build, "Choose \(name)…", #selector(chooseEngine(_:)), target: self, representedObject: key)
             add(build, "Find \(name) Automatically", #selector(resetEngine(_:)), target: self, representedObject: key)
         }

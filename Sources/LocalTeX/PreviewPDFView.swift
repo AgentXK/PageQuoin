@@ -35,7 +35,9 @@ final class PreviewPDFView: PDFView {
     private var pendingTiles: [ObjectIdentifier: [CGRect]] = [:]
     private var frameReady: (() -> Void)?
     private var revealTask: Task<Void, Never>?
-    private lazy var darkPageFilter: CIFilter = {
+    private lazy var darkPageFilter = Self.makeDarkPageFilter()
+
+    static func makeDarkPageFilter() -> CIFilter {
         let filter = CIFilter.colorMatrix()
         // Reverse luminance while retaining some chroma so figures keep their hues.
         let chroma: CGFloat = 0.60
@@ -48,7 +50,8 @@ final class PreviewPDFView: PDFView {
         filter.bVector = CIVector(x: red, y: green, z: blue + chroma, w: 0)
         filter.biasVector = CIVector(x: 0.72, y: 0.727, z: 0.737, w: 0)
         return filter
-    }()
+    }
+
     var onSourceJump: ((Int, CGPoint) -> Bool)?
     var usesDarkAppearance = false {
         didSet {

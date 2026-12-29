@@ -19,7 +19,7 @@ if [[ ! -f "$icon_source" ]]; then
     exit 1
 fi
 
-build_options=(--package-path "$project_dir" --configuration "$configuration" --triple arm64-apple-macosx13.0)
+build_options=(--package-path "$project_dir" --configuration "$configuration" --triple arm64-apple-macosx15.0)
 swift build "${build_options[@]}" --product LocalTeX >&2
 bin_dir="$(swift build "${build_options[@]}" --show-bin-path)"
 
@@ -62,9 +62,9 @@ cat > "$contents_dir/Info.plist" <<PLIST
     <key>CFBundleShortVersionString</key>
     <string>2026.12.29</string>
     <key>CFBundleVersion</key>
-    <string>6</string>
+    <string>7</string>
     <key>LSMinimumSystemVersion</key>
-    <string>13.0</string>
+    <string>15.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>UTImportedTypeDeclarations</key>

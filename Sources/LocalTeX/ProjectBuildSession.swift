@@ -23,13 +23,19 @@ final class ProjectBuildSession {
                                                                            valueOptions: .weakMemory)
     private static let mainKey = "ProjectMainDocuments"
     private static let autoKey = "AutomaticBuildTargets"
+    private static let pausedTeXKey = "PausedTeXpressoTargets"
     private let workspaces = NSHashTable<WorkspaceController>.weakObjects()
     private weak var untitledDocument: TeXDocument?
     private let root: URL?
     let target: URL?
     let isTypst: Bool
     var engineName: String { isTypst ? "Typst" : "Tectonic" }
-    var isLivePreview: Bool { isTypst && automatic }
+    var isTypstLive: Bool { isTypst && automatic }
+    private var watchesSources: Bool { isTypstLive || liveTeX != nil }
+    private(set) var liveTeX: TeXpressoPreview?
+    private(set) var liveTeXFailure: String?
+    private var liveUpdate: Task<Void, Never>?
+    private var rescanRequested = false
 
     private var compileTask: Task<Void, Never>?
     private var automaticTask: Task<Void, Never>?
@@ -59,6 +65,7 @@ final class ProjectBuildSession {
     }
 
     deinit {
+        liveUpdate?.cancel()
         automaticTask?.cancel()
         compileTask?.cancel()
         watcher?.stop()
@@ -185,11 +192,11 @@ final class ProjectBuildSession {
     }
 
     static func sourceDidChange(in document: TeXDocument?, primary: ProjectBuildSession?, liveOnly: Bool = false) {
-        if !liveOnly || primary?.isLivePreview == true { primary?.sourceDidChange() }
+        if !liveOnly || primary?.watchesSources == true { primary?.sourceDidChange() }
         guard let url = document?.fileURL, let sessions = sessions.objectEnumerator() else { return }
         let file = normalized(url)
         for case let session as ProjectBuildSession in sessions.allObjects {
-            if liveOnly && !session.isLivePreview { continue }
+            if liveOnly && !session.watchesSources { continue }
             if let kind = document?.kind, kind.isBuildSource, session.isTypst != (kind == .typst) { continue }
             if session !== primary, let root = session.root, contains(file, in: root) {
                 session.sourceDidChange()
@@ -205,14 +212,22 @@ final class ProjectBuildSession {
     }
 
     func attach(_ workspace: WorkspaceController) {
+        let first = workspaces.allObjects.isEmpty
         workspaces.add(workspace)
+        if first, !isTypst, !automatic, let target, TeXpressoPreview.findEngine() != nil,
+           UserDefaults.standard.stringArray(forKey: Self.pausedTeXKey)?.contains(target.path) != true {
+            startTeXpresso()
+        }
         workspace.buildDidChange(self)
-        if isLivePreview && watcher == nil { updateWatch() }
+        if isTypstLive && watcher == nil { updateWatch() }
     }
 
     func detach(_ workspace: WorkspaceController) {
         workspaces.remove(workspace)
-        if workspaces.allObjects.isEmpty { stopWatch() }
+        if workspaces.allObjects.isEmpty {
+            stopWatch()
+            stopTeXpresso()
+        }
     }
 
     func refreshSharedPreview() {
@@ -241,7 +256,8 @@ final class ProjectBuildSession {
 
     private func sourceDidChange() {
         revision += 1
-        if phase == .complete && !isLivePreview {
+        if liveTeX != nil { scheduleTeXpresso() }
+        if phase == .complete && !isTypstLive {
             phase = .outdated
             publish()
         }
@@ -249,14 +265,21 @@ final class ProjectBuildSession {
     }
 
     func toggleAutomatic() {
-        automatic.toggle()
+        if liveTeX != nil { setTeXpresso(false) }
+        liveTeXFailure = nil
+        setAutomatic(!automatic)
+        publish()
+    }
+
+    private func setAutomatic(_ enabled: Bool) {
+        automatic = enabled
         if let target {
             var settings = UserDefaults.standard.dictionary(forKey: Self.autoKey) ?? [:]
             if automatic == isTypst { settings.removeValue(forKey: target.path) }
             else { settings[target.path] = automatic }
             UserDefaults.standard.set(settings, forKey: Self.autoKey)
         }
-        if isLivePreview {
+        if isTypstLive {
             updateWatch()
         } else if automatic {
             scheduleBuild()
@@ -266,7 +289,6 @@ final class ProjectBuildSession {
             automaticTask = nil
             compileAgain = false
         }
-        publish()
     }
 
     private func scheduleBuild() {
@@ -279,20 +301,92 @@ final class ProjectBuildSession {
             try? await Task.sleep(for: .milliseconds(delay))
             guard !Task.isCancelled, let self else { return }
             automaticTask = nil
-            if isLivePreview { updateWatch() }
+            if isTypstLive { updateWatch() }
             else if compileTask == nil { compile() }
             else { compileAgain = true }
         }
     }
 
     func restartTypstPreview() {
-        guard isLivePreview else { return }
+        guard isTypstLive else { return }
         stopWatch()
         updateWatch()
     }
 
     func refreshWatchFiles() {
-        if isLivePreview && watcher != nil { scheduleBuild() }
+        if isTypstLive && watcher != nil { scheduleBuild() }
+        if liveTeX != nil { scheduleTeXpresso(rescan: true) }
+    }
+
+    func toggleTeXpresso() {
+        setTeXpresso(liveTeX == nil)
+        publish()
+    }
+
+    private func setTeXpresso(_ enabled: Bool) {
+        guard !isTypst, let target else { return }
+        let defaults = UserDefaults.standard
+        var paused = Set(defaults.stringArray(forKey: Self.pausedTeXKey) ?? [])
+        if !enabled {
+            paused.insert(target.path)
+            stopTeXpresso()
+        } else {
+            paused.remove(target.path)
+            if automatic { setAutomatic(false) }
+            startTeXpresso()
+        }
+        defaults.set(Array(paused), forKey: Self.pausedTeXKey)
+    }
+
+    func restartTeXpresso() {
+        guard liveTeX != nil || liveTeXFailure != nil else { return }
+        stopTeXpresso()
+        startTeXpresso()
+        publish()
+    }
+
+    private func startTeXpresso() {
+        guard let target, !isTypst, !automatic, liveTeX == nil else { return }
+        liveTeXFailure = nil
+        guard let executable = TeXpressoPreview.findEngine() else {
+            liveTeXFailure = "Install the TeXpresso runtime or use Build → Choose TeXpresso…"
+            return
+        }
+        let selected = UserDefaults.standard.string(forKey: AppDelegate.enginePathKey).map { URL(fileURLWithPath: $0) }
+        guard let tectonic = selected ?? TectonicCompiler.findEngine(),
+              FileManager.default.isExecutableFile(atPath: tectonic.path) else {
+            liveTeXFailure = "TeXpresso needs Tectonic. Use Build → Choose Tectonic…"
+            return
+        }
+        let live = TeXpressoPreview(target: target)
+        liveTeX = live
+        live.onFailure = { [weak self, weak live] reason in
+            guard let self, liveTeX === live else { return }
+            stopTeXpresso()
+            liveTeXFailure = reason
+            publish()
+        }
+        live.start(executable: executable, tectonic: tectonic,
+                   sources: Self.openSources(in: root ?? target.deletingLastPathComponent()))
+    }
+
+    private func stopTeXpresso() {
+        liveUpdate?.cancel()
+        liveUpdate = nil
+        rescanRequested = false
+        liveTeX?.stop()
+        liveTeX = nil
+    }
+
+    private func scheduleTeXpresso(rescan: Bool = false) {
+        rescanRequested = rescanRequested || rescan
+        liveUpdate?.cancel()
+        liveUpdate = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(65))
+            guard !Task.isCancelled, let self, let target, let liveTeX else { return }
+            liveTeX.update(Self.openSources(in: root ?? target.deletingLastPathComponent()), rescan: rescanRequested)
+            rescanRequested = false
+        }
     }
 
     private func stopWatch() {
@@ -303,7 +397,7 @@ final class ProjectBuildSession {
     }
 
     private func updateWatch(force: Bool = false) {
-        guard isLivePreview, !workspaces.allObjects.isEmpty else { return }
+        guard isTypstLive, !workspaces.allObjects.isEmpty else { return }
         if compileTask != nil {
             compileAgain = true
             return
@@ -355,7 +449,7 @@ final class ProjectBuildSession {
 
     func compile() {
         guard compileTask == nil else { return }
-        if isLivePreview {
+        if isTypstLive {
             updateWatch(force: true)
             return
         }
@@ -365,7 +459,7 @@ final class ProjectBuildSession {
 
         let target = target
         let root = root
-        let unsavedSources = root.map { Self.openSources(in: $0, editedOnly: !isTypst) } ?? [:]
+        let unsavedSources = root.map { Self.openSources(in: $0, editedOnly: !isTypst && liveTeX == nil) } ?? [:]
         let source = NSDocumentController.shared.documents
             .compactMap { $0 as? TeXDocument }
             .first { $0.fileURL.map(Self.normalized) == target && target != nil }?.source ?? untitledDocument?.source
@@ -417,7 +511,7 @@ final class ProjectBuildSession {
         pdfExportWarning = result.pdfExportWarning
         diagnostics = result.diagnostics
         // Watch can report the same PDF more than once, e.g. after saving a buffer.
-        if !isLivePreview || preview?.data != result.pdfData {
+        if !isTypstLive || preview?.data != result.pdfData {
             guard let document = PDFDocument(data: result.pdfData), document.pageCount > 0 else {
                 phase = .failed
                 let message = "Could not open the PDF generated by \(engineName)."

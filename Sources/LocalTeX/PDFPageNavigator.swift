@@ -8,6 +8,10 @@ final class PDFPageNavigator: NSView, NSTextFieldDelegate {
     private static let fieldFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
     private weak var pdfView: PDFView?
     private weak var editingDocument: PDFDocument?
+    private weak var live: TeXpressoPreview?
+    private weak var editingLive: TeXpressoPreview?
+    private var provisional = false
+    private var countLabel: String { String(pageCount) + (provisional ? "+" : "") }
     private let first = NSButton()
     private let previous = NSButton()
     private let next = NSButton()
@@ -58,6 +62,11 @@ final class PDFPageNavigator: NSView, NSTextFieldDelegate {
         updatePage()
     }
 
+    func showLive(_ preview: TeXpressoPreview?) {
+        live = preview
+        updatePage()
+    }
+
     required init?(coder: NSCoder) { nil }
 
     override var intrinsicContentSize: NSSize {
@@ -80,7 +89,7 @@ final class PDFPageNavigator: NSView, NSTextFieldDelegate {
     }
 
     private var preferredWidth: CGFloat {
-        4 * 22 + labelWidth(pageLabel.stringValue) + pageFieldWidth + labelWidth("of \(pageCount)") + 20
+        4 * 22 + labelWidth(pageLabel.stringValue) + pageFieldWidth + labelWidth("of \(countLabel)") + 20
     }
 
     override func layout() {
@@ -89,7 +98,7 @@ final class PDFPageNavigator: NSView, NSTextFieldDelegate {
         let buttonWidth: CGFloat = showsWords ? 22 : 16
         let gap: CGFloat = showsWords ? 5 : 2
         let prefixWidth = showsWords ? labelWidth(pageLabel.stringValue) : 0
-        let suffix = showsWords ? "of \(pageCount)" : "/ \(pageCount)"
+        let suffix = showsWords ? "of \(countLabel)" : "/ \(countLabel)"
         let suffixWidth = labelWidth(suffix)
         let fieldWidth = pageFieldWidth
         let numberWidth = prefixWidth + fieldWidth + suffixWidth + (showsWords ? 2 : 1) * gap
@@ -145,9 +154,12 @@ final class PDFPageNavigator: NSView, NSTextFieldDelegate {
 
     @objc private func updatePage() {
         let document = pdfView?.document
-        let count = document?.pageCount ?? 0
-        if pageCount != count {
+        let index = live?.view.currentPage ?? pdfView?.currentPage.flatMap { document?.index(for: $0) } ?? 0
+        let incomplete = live?.complete == false
+        let count = live.map { max($0.pageCount, index + 1) } ?? document?.pageCount ?? 0
+        if pageCount != count || provisional != incomplete {
             pageCount = count
+            provisional = incomplete
             isHidden = pageCount == 0
             invalidateIntrinsicContentSize()
             needsLayout = true
@@ -155,15 +167,14 @@ final class PDFPageNavigator: NSView, NSTextFieldDelegate {
         } else {
             isHidden = pageCount == 0
         }
-        let index = pdfView?.currentPage.flatMap { document?.index(for: $0) } ?? 0
         currentPage = index >= 0 && index < pageCount ? index + 1 : 1
         if pageField.currentEditor() == nil {
             pageField.stringValue = String(currentPage)
         }
         first.isEnabled = currentPage > 1
         previous.isEnabled = first.isEnabled
-        last.isEnabled = currentPage < pageCount
-        next.isEnabled = last.isEnabled
+        last.isEnabled = !provisional && currentPage < pageCount
+        next.isEnabled = provisional || last.isEnabled
     }
 
     @objc private func goFirst(_ sender: Any?) { go(to: 1) }
@@ -172,6 +183,12 @@ final class PDFPageNavigator: NSView, NSTextFieldDelegate {
     @objc private func goLast(_ sender: Any?) { go(to: pageCount) }
 
     private func go(to number: Int) {
+        if let live {
+            let maximum = provisional ? max(pageCount, 10_000) : pageCount
+            live.view.go(to: min(max(1, number), maximum) - 1)
+            updatePage()
+            return
+        }
         guard let pdfView, let document = pdfView.document, document.pageCount > 0,
               let page = document.page(at: min(max(1, number), document.pageCount) - 1) else { return }
         pdfView.go(to: page)
@@ -180,29 +197,29 @@ final class PDFPageNavigator: NSView, NSTextFieldDelegate {
 
     func controlTextDidBeginEditing(_ notification: Notification) {
         editingDocument = pdfView?.document
+        editingLive = live
     }
 
-    func controlTextDidEndEditing(_ notification: Notification) {
-        let document = editingDocument
+    private func finishEditing(_ value: String?) {
+        let samePreview = live != nil ? live === editingLive
+            : editingLive == nil && editingDocument != nil && editingDocument === pdfView?.document
+        editingLive = nil
         editingDocument = nil
-        if let document, document === pdfView?.document,
-           let number = Int(pageField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)) {
+        if samePreview, let value, let number = Int(value.trimmingCharacters(in: .whitespacesAndNewlines)) {
             go(to: number)
         }
         pageField.stringValue = String(currentPage)
     }
 
+    func controlTextDidEndEditing(_ notification: Notification) {
+        finishEditing(pageField.stringValue)
+    }
+
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
         guard selector == #selector(NSResponder.insertNewline(_:))
                 || selector == #selector(NSResponder.cancelOperation(_:)) else { return false }
-        let document = editingDocument
-        editingDocument = nil
-        let entered = textView.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        finishEditing(selector == #selector(NSResponder.insertNewline(_:)) ? textView.string : nil)
         window?.makeFirstResponder(nil)
-        if selector == #selector(NSResponder.insertNewline(_:)), let document,
-           document === pdfView?.document, let number = Int(entered) {
-            go(to: number)
-        }
         pageField.stringValue = String(currentPage)
         return true
     }

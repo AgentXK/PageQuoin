@@ -20,7 +20,8 @@ final class WorkspaceController: NSViewController {
 
     struct TabPreview {
         let session: ProjectBuildSession
-        let viewport: PreviewPDFView.TabViewport
+        let viewport: PreviewPDFView.TabViewport?
+        let liveOrigin: CGPoint?
         let searchQuery: String?
         let showsLog: Bool
     }
@@ -50,7 +51,10 @@ final class WorkspaceController: NSViewController {
     private lazy var pdfPageNavigator = PDFPageNavigator(pdfView: pdfView)
     private lazy var pdfSearchBar = PDFSearchBar(pdfView: pdfView)
     private let previewPlaceholder = NSView()
+    private let previewHint = NSTextField(labelWithString: "No compiled PDF yet")
     private let compileButton = PreviewCompileButton()
+    private let liveButton = NSButton()
+    private weak var attachedLiveView: TeXpressoView?
     private lazy var sourceJumpButton = WorkspaceToolbarButton(symbol: "arrow.right", restingBackground: true,
         target: self, action: #selector(showSourceInPDF(_:)))
     private var sourceJumpDividerConstraint: NSLayoutConstraint?
@@ -83,16 +87,26 @@ final class WorkspaceController: NSViewController {
     var hasBuildTarget: Bool { buildSession != nil }
     var canCompile: Bool { buildSession?.isBuilding == false }
     var canStopCompilation: Bool { buildSession?.phase == .building }
-    var canShowSourceInPDF: Bool { sourcePreviewLocation() != nil }
+    var canShowSourceInPDF: Bool {
+        if isTeXpressoEnabled { return canEditSource && documentURL != nil }
+        return sourcePreviewLocation() != nil
+    }
     var canCleanBuildFiles: Bool {
         !isCleaningBuildFiles && buildFilesDirectory != nil
     }
     var buildFilesDirectory: URL? {
         projectDirectory.flatMap(TectonicCompiler.buildArtifactDirectory(in:))
     }
-    var canExport: Bool { buildSession?.preview != nil }
-    var canZoomIn: Bool { canExport && pdfView.canZoomIn }
-    var canZoomOut: Bool { canExport && pdfView.canZoomOut }
+    var canExport: Bool { buildSession?.preview != nil && (!isTeXpressoEnabled || buildSession?.phase == .complete) }
+    var canFitPreview: Bool { visibleLive != nil || pdfView.document != nil }
+    var canZoomIn: Bool { visibleLive.map { $0.view.scale < 5 } ?? (canExport && pdfView.canZoomIn) }
+    var canZoomOut: Bool { visibleLive.map { $0.view.scale > 0.1 } ?? (canExport && pdfView.canZoomOut) }
+    var canUseTeXpresso: Bool { buildSession?.target != nil && !usesTypstCompiler }
+    var isTeXpressoEnabled: Bool { buildSession?.liveTeX != nil }
+    private var visibleLive: TeXpressoPreview? {
+        guard let live = buildSession?.liveTeX, live.hasFrame else { return nil }
+        return live
+    }
     var isSidebarVisible: Bool { !sidebarItem.isCollapsed }
     var isAutoCompiling: Bool { buildSession?.automatic == true }
     var usesTypstCompiler: Bool { buildSession?.isTypst == true }
@@ -223,6 +237,7 @@ final class WorkspaceController: NSViewController {
 
     override func viewDidAppear() {
         super.viewDidAppear()
+        bindLiveView()
         document?.checkForExternalFileChanges()
     }
 
@@ -233,7 +248,13 @@ final class WorkspaceController: NSViewController {
         let sourcePane = makePane(header: tabStrip, content: makeEditorContent())
         compileButton.target = self
         compileButton.action = #selector(performPreviewBuildAction(_:))
-        let previewHeader = PDFPreviewHeader(compileButton: compileButton, navigator: pdfPageNavigator,
+        liveButton.bezelStyle = .accessoryBarAction
+        liveButton.showsBorderOnlyWhileMouseInside = true
+        liveButton.imagePosition = .imageOnly
+        liveButton.target = self
+        liveButton.action = #selector(toggleTeXpresso(_:))
+        liveButton.setAccessibilityIdentifier("ToggleTeXpresso")
+        let previewHeader = PDFPreviewHeader(compileButton: compileButton, liveButton: liveButton, navigator: pdfPageNavigator,
                                             trailingControls: makePreviewControls(), zoomLabel: zoomLabel)
         let previewPane = makePane(header: previewHeader, content: makePreview())
         for pane in [sourcePane, previewPane] {
@@ -681,8 +702,9 @@ final class WorkspaceController: NSViewController {
     }
 
     func rememberPreviewBeforeTabSwitch() -> TabPreview? {
-        if let buildSession, let viewport = pdfView.captureTabViewport() {
-            detachedPreview = TabPreview(session: buildSession, viewport: viewport,
+        if let buildSession, visibleLive != nil || pdfView.document != nil {
+            detachedPreview = TabPreview(session: buildSession, viewport: pdfView.captureTabViewport(),
+                                         liveOrigin: visibleLive?.view.contentView.bounds.origin,
                                          searchQuery: pdfSearchBar.visibleQuery, showsLog: !logPanel.isHidden)
         } else {
             detachedPreview = nil
@@ -691,13 +713,20 @@ final class WorkspaceController: NSViewController {
     }
 
     func restorePreviewAfterTabSwitch(_ previous: TabPreview?) {
+        bindLiveView()
         let preview = previous?.session === buildSession ? previous : detachedPreview
         detachedPreview = nil
         guard let preview, preview.session === buildSession else { return }
-        pdfSearchBar.restoreVisibleQuery(preview.searchQuery)
+        pdfSearchBar.restoreVisibleQuery(isTeXpressoEnabled ? nil : preview.searchQuery)
         setLogVisible(preview.showsLog)
         view.layoutSubtreeIfNeeded()
-        pdfView.restoreTabViewport(preview.viewport)
+        if let origin = preview.liveOrigin, let canvas = visibleLive?.view {
+            canvas.layoutSubtreeIfNeeded()
+            canvas.contentView.scroll(to: origin)
+            canvas.reflectScrolledClipView(canvas.contentView)
+        } else if let viewport = preview.viewport {
+            pdfView.restoreTabViewport(viewport)
+        }
         updatePreviewControls()
     }
 
@@ -761,6 +790,23 @@ final class WorkspaceController: NSViewController {
         buildSession?.restartTypstPreview()
     }
 
+    @objc func toggleTeXpresso(_ sender: Any?) {
+        guard canUseTeXpresso else { return }
+        if !isTeXpressoEnabled && TeXpressoPreview.findEngine() == nil {
+            let alert = NSAlert()
+            alert.messageText = "TeXpresso is not installed"
+            alert.informativeText = "Run scripts/install-texpresso.sh from the PageQuoin source folder, or select a compatible headless binary in Build → Choose TeXpresso…"
+            if let window = view.window { alert.beginSheetModal(for: window) }
+            return
+        }
+        buildSession?.toggleTeXpresso()
+    }
+
+    func refreshTeXpressoEngine(selected: Bool) {
+        if selected && canUseTeXpresso && !isTeXpressoEnabled { buildSession?.toggleTeXpresso() }
+        else { buildSession?.restartTeXpresso() }
+    }
+
     private func sourcePreviewLocation() -> (ProjectBuildSession, SyncTeXMap.PDFLocation)? {
         guard canEditSource else { return nil }
         let file = documentURL
@@ -775,6 +821,11 @@ final class WorkspaceController: NSViewController {
     }
 
     @objc func showSourceInPDF(_ sender: Any? = nil) {
+        if let live = buildSession?.liveTeX, let file = documentURL, canEditSource {
+            if workspaceLayout == .editorOnly { setWorkspaceLayout(.split) }
+            live.show(file: ProjectBuildSession.normalized(file), line: editor.caretLine)
+            return
+        }
         guard let (session, location) = sourcePreviewLocation() else { return }
         if workspaceLayout == .editorOnly { setWorkspaceLayout(.split) }
         attachBuildSession(session)
@@ -840,6 +891,7 @@ final class WorkspaceController: NSViewController {
                 buildSession.detach(self)
                 self.buildSession = nil
                 display(nil)
+                bindLiveView()
                 showLog("No build log yet.")
                 updateBuildProblems(nil)
                 setLogVisible(false)
@@ -1033,23 +1085,26 @@ final class WorkspaceController: NSViewController {
 
     @objc func zoomIn(_ sender: Any?) {
         guard canZoomIn else { return }
+        if let visibleLive { return visibleLive.view.zoomIn() }
         pdfView.autoScales = false
         pdfView.zoomIn(sender)
     }
 
     @objc func zoomOut(_ sender: Any?) {
         guard canZoomOut else { return }
+        if let visibleLive { return visibleLive.view.zoomOut() }
         pdfView.autoScales = false
         pdfView.zoomOut(sender)
     }
 
     @objc func fitPDF(_ sender: Any?) {
-        guard canExport else { return }
+        if let visibleLive { return visibleLive.view.fitWidth() }
+        guard canFitPreview else { return }
         pdfView.autoScales = true
         updatePreviewControls()
     }
 
-    var canSearchPDF: Bool { pdfView.document != nil }
+    var canSearchPDF: Bool { visibleLive == nil && pdfView.document != nil }
 
     var hasPDFFindFocus: Bool {
         guard canSearchPDF, !pdfView.isHiddenOrHasHiddenAncestor, let window = pdfView.window,
@@ -1077,9 +1132,10 @@ final class WorkspaceController: NSViewController {
                 workspace.updateSourceJumpButton()
             }
         }
+        bindLiveView()
         if logView.string != session.log {
             showLog(session.log)
-            if session.phase == .failed && !session.isLivePreview { setLogVisible(true) }
+            if session.phase == .failed && !session.isTypstLive { setLogVisible(true) }
         }
         updateBuildProblems(session)
         updateStatus(session)
@@ -1087,8 +1143,52 @@ final class WorkspaceController: NSViewController {
         updateToolbar()
     }
 
+    // A tab owns its PDFKit view, but the project owns the live canvas. Move that
+    // canvas to the selected tab so a tab switch never restarts the engine or scrolls.
+    private func bindLiveView() {
+        guard isViewLoaded, view.window != nil, let container = pdfView.superview else { return }
+        let live = buildSession?.liveTeX
+        if let previous = attachedLiveView, previous !== live?.view, previous.superview === container {
+            previous.removeFromSuperview()
+            attachedLiveView = nil
+        }
+        if let live, live.view.superview !== container {
+            let canvas = live.view
+            canvas.removeFromSuperview()
+            canvas.isHidden = !live.hasFrame
+            canvas.darkMode = pdfView.usesDarkAppearance
+            if !pdfView.frame.isEmpty { canvas.frame = pdfView.frame }
+            insertPreview(canvas, in: container)
+            attachedLiveView = canvas
+            live.onChange = { [weak self] in self?.refreshLiveView() }
+            live.onInverse = { [weak self] file, line in
+                self?.navigateToSource(file: file, line: line)
+            }
+            canvas.onPageChange = { [weak self] _ in
+                guard let self else { return }
+                pdfPageNavigator.showLive(visibleLive)
+            }
+            canvas.onScaleChange = { [weak self] _ in self?.updatePreviewControls() }
+        }
+        refreshLiveView()
+    }
+
+    private func refreshLiveView() {
+        let live = buildSession?.liveTeX
+        let showing = live?.hasFrame == true
+        if showing { pdfSearchBar.restoreVisibleQuery(nil) }
+        live?.view.isHidden = !showing
+        pdfView.isHidden = showing || pdfView.document == nil
+        previewPlaceholder.isHidden = showing || pdfView.document != nil
+        previewHint.stringValue = live == nil ? "No compiled PDF yet"
+            : live?.warning == nil ? "Starting TeXpresso…" : "Waiting for valid LaTeX"
+        pdfPageNavigator.showLive(visibleLive)
+        updatePreviewControls()
+        if let buildSession { updateStatus(buildSession) }
+    }
+
     private func display(_ preview: ProjectBuildSession.Preview?) {
-        if buildSession?.isLivePreview == true, let preview, let container = pdfView.superview,
+        if buildSession?.isTypstLive == true, let preview, let container = pdfView.superview,
            pdfView.window != nil, !pdfView.isHiddenOrHasHiddenAncestor,
            let viewport = pdfView.captureTabViewport() {
             if nextPDFView?.document === preview.document { return }
@@ -1139,7 +1239,11 @@ final class WorkspaceController: NSViewController {
     private func updatePreviewControls() {
         zoomOutButton.isEnabled = canZoomOut
         zoomInButton.isEnabled = canZoomIn
-        fitButton.isEnabled = canExport
+        fitButton.isEnabled = canFitPreview
+        if let visibleLive {
+            zoomLabel.stringValue = "\(Int((100 * visibleLive.view.scale).rounded()))%"
+            return
+        }
         guard let pdf = pdfView.document, pdf.pageCount > 0 else {
             zoomLabel.stringValue = "—"
             return
@@ -1186,6 +1290,9 @@ final class WorkspaceController: NSViewController {
         let symbol: String
         let color: NSColor
         switch session.phase {
+        case .ready where session.liveTeX != nil, .outdated where session.liveTeX != nil:
+            (message, symbol, color) = (session.liveTeX?.hasFrame == true ? "Live Preview" : "Starting Live Preview…",
+                                       "bolt.fill", AppPalette.accent)
         case .ready:
             (message, symbol, color) = ("Ready", "circle", AppPalette.secondaryText)
         case .building:
@@ -1208,7 +1315,7 @@ final class WorkspaceController: NSViewController {
                 (message, symbol, color) = ("Source changed · Press ⌘R to update the preview", "circle.dotted", AppPalette.warning)
             }
         case .failed:
-            if session.isLivePreview, let issue = session.diagnostics.first(where: { $0.severity == .error }) {
+            if session.isTypstLive, let issue = session.diagnostics.first(where: { $0.severity == .error }) {
                 message = [issue.location, issue.message, "⌘L for details"].compactMap { $0 }.joined(separator: " · ")
             } else {
                 message = !canExport ? "Build failed · See the build log" : "Build failed · Showing the last successful PDF"
@@ -1217,15 +1324,17 @@ final class WorkspaceController: NSViewController {
         }
         let problemCount = session.diagnostics.count
         let problems = problemCount == 1 ? "1 problem" : "\(problemCount) problems"
-        statusLabel.stringValue = [externalFileNotice, message, problemCount > 0 ? problems : nil, session.target?.lastPathComponent,
+        let liveWarning = session.liveTeX?.warning ?? session.liveTeXFailure
+        let liveLabel = session.liveTeX != nil ? "TeXpresso" : nil
+        statusLabel.stringValue = [externalFileNotice, liveWarning, message, liveLabel, problemCount > 0 ? problems : nil, session.target?.lastPathComponent,
                                    session.automatic ? (session.isTypst ? "Live Preview" : "Auto-compile") : nil,
                                    autosaveWarning == nil ? nil : "Autosave failed",
                                    session.pdfExportWarning == nil ? nil : "PDF not saved"]
             .compactMap { $0 }.joined(separator: " · ")
-        let warnings = [externalFileNotice, autosaveWarning, session.pdfExportWarning].compactMap { $0 }
+        let warnings = [externalFileNotice, liveWarning, autosaveWarning, session.pdfExportWarning].compactMap { $0 }
         statusLabel.toolTip = warnings.isEmpty ? nil : warnings.joined(separator: "\n")
         statusImage.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-        statusImage.contentTintColor = color
+        statusImage.contentTintColor = liveWarning == nil ? color : AppPalette.warning
     }
 
     private func makePane(header: NSView, content: NSViewController) -> NSViewController {
@@ -1349,6 +1458,7 @@ final class WorkspaceController: NSViewController {
     @objc private func updatePDFAppearance(_ notification: Notification? = nil) {
         let isDark = UserDefaults.standard.bool(forKey: Self.pdfDarkAppearanceKey)
         pdfView.usesDarkAppearance = isDark
+        buildSession?.liveTeX?.view.darkMode = isDark
         nextPDFView?.usesDarkAppearance = isDark
         let label = isDark ? "Use Light PDF Appearance" : "Use Dark PDF Appearance"
         pdfAppearanceButton.image = NSImage(systemSymbolName: isDark ? "sun.max" : "moon", accessibilityDescription: nil)?
@@ -1414,7 +1524,7 @@ final class WorkspaceController: NSViewController {
             artwork.centerXAnchor.constraint(equalTo: emblem.centerXAnchor),
             artwork.centerYAnchor.constraint(equalTo: emblem.centerYAnchor)
         ])
-        let hint = NSTextField(labelWithString: "No compiled PDF yet")
+        let hint = previewHint
         hint.textColor = AppPalette.secondaryText
         hint.font = .systemFont(ofSize: 13)
         let emptyState = NSStackView(views: [emblem, hint])
@@ -1686,6 +1796,13 @@ final class WorkspaceController: NSViewController {
     private func updateToolbar() {
         compileButton.update(phase: buildSession?.phase, targetName: buildSession?.target?.lastPathComponent,
                              livePreview: usesTypstCompiler ? isAutoCompiling : nil)
+        liveButton.isHidden = !canUseTeXpresso
+        liveButton.image = NSImage(systemSymbolName: isTeXpressoEnabled ? "bolt.fill" : "bolt",
+                                   accessibilityDescription: nil)?.withSymbolConfiguration(.init(pointSize: 12, weight: .medium))
+        liveButton.contentTintColor = isTeXpressoEnabled ? AppPalette.accent : AppPalette.secondaryText
+        liveButton.toolTip = isTeXpressoEnabled ? "Pause TeXpresso and show compiled PDF" : "Start TeXpresso Live Preview"
+        liveButton.setAccessibilityLabel(liveButton.toolTip)
+        compileButton.superview?.needsLayout = true
         updateSourceJumpButton()
         let name = projectDirectory?.lastPathComponent ?? ""
         projectButton.title = name.isEmpty ? AppIdentity.displayName : name
@@ -1703,6 +1820,7 @@ final class WorkspaceController: NSViewController {
 
 private final class PDFPreviewHeader: WorkspaceSurface {
     private let compileButton: PreviewCompileButton
+    private let liveButton: NSButton
     private let navigator: PDFPageNavigator
     private let trailingControls: NSView
     private let zoomLabel: NSTextField
@@ -1710,9 +1828,10 @@ private final class PDFPreviewHeader: WorkspaceSurface {
     private let controlsSize: NSSize
     private let zoomLabelWidth: CGFloat
 
-    init(compileButton: PreviewCompileButton, navigator: PDFPageNavigator, trailingControls: NSView,
+    init(compileButton: PreviewCompileButton, liveButton: NSButton, navigator: PDFPageNavigator, trailingControls: NSView,
          zoomLabel: NSTextField) {
         self.compileButton = compileButton
+        self.liveButton = liveButton
         self.navigator = navigator
         self.trailingControls = trailingControls
         self.zoomLabel = zoomLabel
@@ -1720,7 +1839,7 @@ private final class PDFPreviewHeader: WorkspaceSurface {
         zoomLabelWidth = zoomLabel.fittingSize.width
         super.init(AppPalette.chrome)
         setAccessibilityLabel("PDF Preview")
-        for child in [compileButton, navigator, trailingControls, rule] { addSubview(child) }
+        for child in [compileButton, liveButton, navigator, trailingControls, rule] { addSubview(child) }
     }
 
     required init?(coder: NSCoder) { nil }
@@ -1731,20 +1850,22 @@ private final class PDFPreviewHeader: WorkspaceSurface {
         let navigationWidth = navigator.isHidden ? 0 : navigationSize.width
         let regularEdge: CGFloat = 10
         let regularGap: CGFloat = 6
-        let regularWidth = PreviewCompileButton.regularWidth + navigationWidth + controlsSize.width
+        let liveWidth: CGFloat = liveButton.isHidden ? 0 : 26
+        let regularWidth = PreviewCompileButton.regularWidth + liveWidth + navigationWidth + controlsSize.width
             + 2 * (regularEdge + regularGap)
         let compact = bounds.width < regularWidth
-        compileButton.isCompact = compact
+        compileButton.isCompact = bounds.width < regularWidth - zoomLabelWidth - 12
         zoomLabel.isHidden = compact
         let edge = compact ? 6 : regularEdge
         let gap = compact ? 4 : regularGap
         let compileSize = compileButton.intrinsicContentSize
         compileButton.frame = NSRect(x: bounds.minX + edge, y: floor(bounds.midY - compileSize.height / 2),
                                      width: compileSize.width, height: compileSize.height)
+        liveButton.frame = NSRect(x: compileButton.frame.maxX + 2, y: floor(bounds.midY - 11), width: 24, height: 22)
         let controlsWidth = compact ? controlsSize.width - zoomLabelWidth : controlsSize.width
         trailingControls.frame = NSRect(x: bounds.maxX - edge - controlsWidth, y: floor(bounds.midY - controlsSize.height / 2),
                                          width: controlsWidth, height: controlsSize.height)
-        let left = compileButton.frame.maxX + gap
+        let left = compileButton.frame.maxX + liveWidth + gap
         let right = trailingControls.frame.minX - gap
         let width = max(0, min(navigationWidth, right - left))
         let preferredX = bounds.midX - width / 2
