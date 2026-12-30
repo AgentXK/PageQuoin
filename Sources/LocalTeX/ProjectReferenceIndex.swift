@@ -82,8 +82,8 @@ actor ProjectReferenceIndex {
         }
     }
 
-    func definition(of label: String, in input: Input) -> Definition? {
-        entries(in: input, refresh: true).first { $0.kind == .label && $0.key == label }?.definition
+    func definition(of key: String, kind: ProjectReferenceKind = .label, in input: Input) -> Definition? {
+        entries(in: input, refresh: true).first { $0.kind == kind && $0.key == key }?.definition
     }
 
     private func entries(in input: Input, refresh: Bool = false) -> [Entry] {
@@ -198,12 +198,13 @@ actor ProjectReferenceIndex {
                 scanner.skipTrivia()
                 if let range = scanner.readGroup() {
                     let environment = scanner.source.substring(with: range)
-                    if verbatimEnvironments.contains(environment) { scanner.skipVerbatimEnvironment(environment) }
+                    if TeXScanner.verbatimEnvironments.contains(environment) { scanner.skipVerbatimEnvironment(environment) }
                 }
                 continue
             }
-            guard command == "label" else { continue }
+            guard command == "label" || command == "bibitem" else { continue }
             scanner.skipTrivia()
+            if command == "bibitem", scanner.readGroup(optional: true) != nil { scanner.skipTrivia() }
             guard let group = scanner.readGroup() else { continue }
             let raw = scanner.source.substring(with: group)
             let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -211,15 +212,14 @@ actor ProjectReferenceIndex {
                   key.rangeOfCharacter(from: invalidLabelCharacters) == nil else { continue }
             let relativeRange = (raw as NSString).range(of: key)
             let position = NSRange(location: group.location + relativeRange.location, length: relativeRange.length)
-            entries.append(Entry(kind: .label, key: key, detail: file?.lastPathComponent ?? "Current file",
+            entries.append(Entry(kind: command == "bibitem" ? .citation : .label,
+                                 key: key, detail: file?.lastPathComponent ?? "Current file",
                                  file: file, range: position))
         }
         return entries
     }
 
     private static let invalidLabelCharacters = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\\{}#%,"))
-    private static let verbatimEnvironments: Set<String> = ["verbatim", "verbatim*", "Verbatim", "BVerbatim", "LVerbatim",
-                                                              "lstlisting", "minted", "comment"]
 
     private static func fold(_ value: String) -> String {
         value.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: .current)

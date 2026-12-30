@@ -45,8 +45,14 @@ final class TeXpressoPreview {
     private(set) var pageCount = 0
     private(set) var complete = false
     private(set) var hasFrame = false
-    private(set) var warning: String?
+    private var previewWarning: String?
+    private var bibliographyWarning: String?
+    var warning: String? { previewWarning ?? bibliographyWarning }
     private let target: URL
+    private let bibliographyFile: URL
+    private let bibliographyPath: String
+    private(set) var bibliography: LiveBibliography?
+    private(set) var bibliographyText: String?
     private var process: TeXpressoProcess?
     private var startup: Task<Void, Never>?
     private var buffers: [URL: String] = [:]
@@ -62,6 +68,11 @@ final class TeXpressoPreview {
 
     init(target: URL) {
         self.target = target
+        bibliographyFile = target.deletingPathExtension().appendingPathExtension("bbl")
+        // A virtual .bbl may not exist on disk. Resolve its parent so TeXpresso
+        // sees the same physical path as its working directory, even via /tmp.
+        bibliographyPath = URL(fileURLWithPath: SharedProjectStore.canonicalPath(target.deletingLastPathComponent()))
+            .appendingPathComponent(bibliographyFile.lastPathComponent).path
         view.onPageRequest = { [weak self] page, width in
             guard let self else { return }
             pending.removeAll { $0.page == page }
@@ -75,8 +86,17 @@ final class TeXpressoPreview {
         }
     }
 
-    func start(executable: URL, tectonic: URL, sources: [URL: String]) {
+    func start(executable: URL, tectonic: URL, sources: [URL: String], projectRoot: URL? = nil) {
         buffers = sources
+        let references = LiveBibliography(target: target, root: projectRoot ?? target.deletingLastPathComponent(),
+                                          engine: tectonic)
+        bibliography = references
+        references.onUpdate = { [weak self] text in self?.setBibliography(text) }
+        references.onFailure = { [weak self] in
+            self?.bibliographyWarning = "Bibliography update failed. Press ⌘R for diagnostics."
+            self?.onChange?()
+        }
+        references.update(sources)
         startup = Task { [weak self] in
             let supported = await Task.detached { Self.supportsPreview(executable) }.value
             guard !Task.isCancelled, let self else { return }
@@ -104,6 +124,7 @@ final class TeXpressoPreview {
 
     func stop() {
         startup?.cancel()
+        bibliography = nil
         process?.stop()
         process = nil
         view.removeFromSuperview()
@@ -112,15 +133,35 @@ final class TeXpressoPreview {
     func update(_ sources: [URL: String], rescan: Bool) {
         let previous = buffers
         buffers = sources
+        bibliography?.update(sources)
         guard process != nil else { return }
         synchronize(previous: previous, rescan: rescan)
+    }
+
+    private func setBibliography(_ text: String?) {
+        let wasWarning = bibliographyWarning != nil
+        bibliographyWarning = nil
+        if wasWarning { onChange?() }
+        guard text != bibliographyText else { return }
+        bibliographyText = text
+        guard process != nil else { return }
+        // Re-opening a VFS entry replaces it without exposing a stale disk copy.
+        // A project that no longer uses a database can use its own .bbl again.
+        let replacement = text ?? buffers[bibliographyFile]
+        let command: [Any] = replacement.map { ["open", bibliographyPath, $0] } ?? ["close", bibliographyPath]
+        sendChanges([command, ["rerun-once"]])
     }
 
     private func synchronize(previous: [URL: String] = [:], rescan: Bool = false, reset: Bool = false) {
         var commands: [[Any]] = []
         if reset { commands.append(["rerun", true]) }
-        for file in previous.keys where buffers[file] == nil { commands.append(["close", SharedProjectStore.canonicalPath(file)]) }
+        if reset, let bibliographyText { commands.append(["open", bibliographyPath, bibliographyText]) }
+        for file in previous.keys where buffers[file] == nil {
+            if file == bibliographyFile && bibliographyText != nil { continue }
+            commands.append(["close", SharedProjectStore.canonicalPath(file)])
+        }
         for (file, text) in buffers {
+            if file == bibliographyFile && bibliographyText != nil { continue }
             if let before = previous[file] {
                 if let edit = Self.delta(from: before, to: text) {
                     commands.append(["change", SharedProjectStore.canonicalPath(file), edit.offset, edit.length, edit.text])
@@ -131,12 +172,15 @@ final class TeXpressoPreview {
         }
         if rescan { commands.append(["rescan"]) }
         guard !commands.isEmpty else { return }
+        sendChanges(commands)
+    }
+
+    private func sendChanges(_ changes: [[Any]]) {
         // Older revisions may still be in the output pipe when an edit is sent.
         sequence += 1
         invalidate()
         lastError = nil
-        commands.append(["preview-barrier", sequence])
-        process?.send(commands)
+        process?.send(changes + [["preview-barrier", sequence]])
     }
 
     /// TeXpresso counts UTF-8 bytes. Keep splice boundaries on Unicode scalars.
@@ -214,7 +258,7 @@ final class TeXpressoPreview {
             complete = finished
             if !finished || count > 0 { view.updateCount(count, complete: finished) }
             if changed { view.invalidatePages() }
-            if finished && count == 0 { warning = lastError ?? "No pages produced. Press ⌘R for diagnostics." }
+            if finished && count == 0 { previewWarning = lastError ?? "No pages produced. Press ⌘R for diagnostics." }
             onChange?()
         case "preview-image":
             guard message.count >= 2, let info = message[1] as? [String: Any], let active,
@@ -225,7 +269,7 @@ final class TeXpressoPreview {
             guard let body, let image = NSImage(data: body),
                   let bounds = info["bounds"] as? [Double], bounds.count == 4,
                   bounds[2] > bounds[0], bounds[3] > bounds[1] else {
-                warning = "Could not display the TeXpresso page."
+                previewWarning = "Could not display the TeXpresso page."
                 onChange?()
                 return
             }
@@ -233,7 +277,7 @@ final class TeXpressoPreview {
             view.display(image, page: active.page, bounds: CGRect(x: bounds[0], y: bounds[1],
                          width: bounds[2] - bounds[0], height: bounds[3] - bounds[1]))
             hasFrame = true
-            warning = lastError
+            previewWarning = lastError
             sendForwardIfReady()
             onChange?()
         case "preview-retry", "preview-error":
@@ -242,7 +286,7 @@ final class TeXpressoPreview {
             if name == "preview-retry" {
                 view.invalidatePages()
             } else if !complete || active.page < pageCount {
-                warning = lastError ?? "Preview unavailable. Press ⌘R for diagnostics."
+                previewWarning = lastError ?? "Preview unavailable. Press ⌘R for diagnostics."
                 onChange?()
             }
             requestNext()
@@ -251,7 +295,7 @@ final class TeXpressoPreview {
                   let available = message[3] as? Int else { return }
             pageCount = max(0, available)
             complete = true
-            warning = lastError ?? "Preview stopped. Correct the source or press ⌘R for diagnostics."
+            previewWarning = lastError ?? "Preview stopped. Correct the source or press ⌘R for diagnostics."
             if pageCount > 0 { view.updateCount(pageCount, complete: true) }
             onChange?()
         case "preview-forward":

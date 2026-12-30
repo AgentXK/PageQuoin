@@ -24,13 +24,15 @@ final class ProjectFileWatcher {
 
     private let rootPath: String
     private let rootPrefix: String
+    private let extensions: Set<String>?
     private let onChange: @MainActor () -> Void
     private var stream: FSEventStreamRef?
     private var pendingRefresh: DispatchWorkItem?
 
-    init?(root: URL, onChange: @escaping @MainActor () -> Void) {
+    init?(root: URL, extensions: Set<String>? = nil, onChange: @escaping @MainActor () -> Void) {
         rootPath = SharedProjectStore.canonicalPath(root)
         rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        self.extensions = extensions
         self.onChange = onChange
 
         // The native stream owns the callback context without retaining the watcher.
@@ -92,8 +94,12 @@ final class ProjectFileWatcher {
     private func receive(paths: NSArray, count: Int, flags: UnsafePointer<FSEventStreamEventFlags>) {
         let shouldRefresh = (0..<count).contains { index in
             if flags[index] & Self.rescanFlags != 0 { return true }
-            guard flags[index] & Self.listingFlags != 0,
-                  let path = paths[index] as? String else { return false }
+            guard let path = paths[index] as? String else { return false }
+            if let extensions {
+                guard extensions.contains((path as NSString).pathExtension.lowercased()),
+                      flags[index] & (Self.listingFlags | FSEventStreamEventFlags(kFSEventStreamEventFlagItemModified)) != 0
+                else { return false }
+            } else if flags[index] & Self.listingFlags == 0 { return false }
             if path == rootPath { return true }
             guard path.hasPrefix(rootPrefix) else { return false }
             return path.dropFirst(rootPrefix.count).split(separator: "/").allSatisfy { $0.first != "." }

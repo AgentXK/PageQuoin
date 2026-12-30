@@ -27,6 +27,7 @@ final class TypstWatcher: @unchecked Sendable {
     private var output = Data()
     private var revision = 0
     private var renderingRevision = 0
+    private var initialPreviewOnly = true
     private var pdfURL: URL { directory.appendingPathComponent("output.pdf") }
 
     init(target: URL?, projectRoot: URL?, engineURL: URL?,
@@ -51,6 +52,7 @@ final class TypstWatcher: @unchecked Sendable {
                 try run.checkCancellation()
                 let newRevision = self.revision != revision
                 self.revision = revision
+                if force || newRevision { initialPreviewOnly = false }
                 let main: String
                 if let source {
                     main = source
@@ -138,6 +140,10 @@ final class TypstWatcher: @unchecked Sendable {
         }
         output.removeAll(keepingCapacity: true)
         guard renderingRevision == revision else { return }
+        // Opening a project needs a live frame, not a new sibling PDF. Later
+        // watch reports can also come from an included file changing on disk.
+        let destination = initialPreviewOnly ? nil : export
+        initialPreviewOnly = false
         let log = project.originalPaths(in: lines[status...].joined(separator: "\n"))
         let root = projectRoot ?? target?.deletingLastPathComponent() ?? project.root
         let diagnostics = TypstDiagnostics(target: target, root: root).parse(output: log)
@@ -152,7 +158,7 @@ final class TypstWatcher: @unchecked Sendable {
                 throw CompilationError.missingPDF("Typst", log: log, diagnostics: diagnostics)
             }
             let result = try TectonicCompiler.result(pdf: data, log: log, diagnostics: diagnostics,
-                                                     syncTeX: nil, export: export, run: run)
+                                                     syncTeX: nil, export: destination, run: run)
             send(.preview(result))
         } catch is CancellationError {
             return

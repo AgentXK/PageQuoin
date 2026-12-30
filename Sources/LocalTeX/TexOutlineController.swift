@@ -1,5 +1,18 @@
 import AppKit
 
+private final class SectionOutlineView: NSOutlineView {
+    var onReturn: ((Int) -> Void)?
+
+    override func keyDown(with event: NSEvent) {
+        if (event.keyCode == 36 || event.keyCode == 76), selectedRow >= 0,
+           event.modifierFlags.intersection([.command, .option, .shift, .control]).isEmpty {
+            onReturn?(selectedRow)
+            return
+        }
+        super.keyDown(with: event)
+    }
+}
+
 @MainActor
 final class TexOutlineController: NSViewController, NSOutlineViewDataSource, NSOutlineViewDelegate {
     private struct HeadingKey: Hashable {
@@ -14,8 +27,9 @@ final class TexOutlineController: NSViewController, NSOutlineViewDataSource, NSO
     }
 
     private final class Item {
-        let heading: TeXOutlineHeading
+        var heading: TeXOutlineHeading
         let id: ItemID
+        weak var parent: Item?
         var children: [Item] = []
 
         init(heading: TeXOutlineHeading, id: ItemID) {
@@ -24,16 +38,21 @@ final class TexOutlineController: NSViewController, NSOutlineViewDataSource, NSO
         }
     }
 
-    private let outline = NSOutlineView()
+    private let outline = SectionOutlineView()
     private let emptyLabel = NSTextField(labelWithString: "No section headings")
     private var roots: [Item] = []
+    private var items: [Item] = []
+    private var sectionsByFile: [URL?: [Item]] = [:]
+    private var caret: (file: URL?, offset: Int)?
+    private var currentSection: Item?
+    private var pendingNavigation: ItemID?
     private var collapsed: Set<ItemID> = []
     private var collapsingItem: ItemID?
     private var isReloading = false
-    private var displayedHeadings: [TeXOutlineHeading]?
     private var updateTask: Task<Void, Never>?
 
     var onNavigate: ((TeXOutlineHeading) -> Void)?
+    var onSectionChange: ((String?) -> Void)?
 
     deinit { updateTask?.cancel() }
 
@@ -54,6 +73,7 @@ final class TexOutlineController: NSViewController, NSOutlineViewDataSource, NSO
         outline.delegate = self
         outline.target = self
         outline.action = #selector(navigate(_:))
+        outline.onReturn = { [weak self] row in self?.activate(row) }
         outline.setAccessibilityLabel("Project outline")
 
         emptyLabel.font = .systemFont(ofSize: 12)
@@ -88,6 +108,59 @@ final class TexOutlineController: NSViewController, NSOutlineViewDataSource, NSO
         }
     }
 
+    func followCaret(file: URL?, offset: Int, lineEnd: Int? = nil) {
+        // Heading ranges start at the title. Include the leading command or Typst marker.
+        caret = (file, max(offset, lineEnd ?? offset))
+        if updateTask == nil { updateCurrentSection() }
+    }
+
+    private func updateCurrentSection() {
+        guard let caret else { return }
+        let sections = sectionsByFile[caret.file] ?? []
+        var low = 0
+        var high = sections.count
+        while low < high {
+            let mid = (low + high) / 2
+            if sections[mid].heading.range.location <= caret.offset { low = mid + 1 }
+            else { high = mid }
+        }
+        let section = low > 0 ? sections[low - 1] : nil
+        let previous = currentSection
+        guard previous !== section || outline.window?.firstResponder !== outline else { return }
+        currentSection = section
+        selectCurrentSection(reveal: previous?.id != section?.id)
+        if previous?.heading.title != section?.heading.title {
+            onSectionChange?(section?.heading.title)
+        }
+    }
+
+    private func selectCurrentSection(reveal: Bool) {
+        var item = currentSection
+        while let candidate = item {
+            let row = outline.row(forItem: candidate)
+            if row >= 0 {
+                if outline.selectedRow != row {
+                    outline.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                    if reveal { outline.scrollRowToVisible(row) }
+                }
+                return
+            }
+            item = candidate.parent
+        }
+        if outline.selectedRow >= 0 { outline.deselectAll(nil) }
+    }
+
+    private func updateVisibleAncestor(afterChanging branch: Item) {
+        var ancestor = currentSection?.parent
+        while let item = ancestor {
+            if item === branch {
+                selectCurrentSection(reveal: false)
+                return
+            }
+            ancestor = item.parent
+        }
+    }
+
     private func scheduleUpdate(_ snapshot: @escaping () -> @Sendable () -> [TeXOutlineHeading]) {
         updateTask?.cancel()
         updateTask = Task { [weak self] in
@@ -101,18 +174,31 @@ final class TexOutlineController: NSViewController, NSOutlineViewDataSource, NSO
             }
             guard !Task.isCancelled, let self else { return }
             self.updateTask = nil
-            guard self.displayedHeadings != headings else { return }
-            self.displayedHeadings = headings
             self.reload(headings)
+            self.updateCurrentSection()
+            if let id = self.pendingNavigation {
+                self.pendingNavigation = nil
+                if let item = self.items.first(where: { $0.id == id }) {
+                    self.onNavigate?(item.heading)
+                }
+            }
         }
     }
 
     private func reload(_ headings: [TeXOutlineHeading]) {
+        // Most edits only move later headings. Reuse the rows so typing does
+        // not collapse, scroll or recreate the outline.
+        if items.count == headings.count, zip(items, headings).allSatisfy({ item, heading in
+            item.id.heading == HeadingKey(title: heading.title, level: heading.level, file: heading.file)
+        }) {
+            for (item, heading) in zip(items, headings) { item.heading = heading }
+            return
+        }
         _ = view
         let selected: Item? = outline.selectedRow >= 0 ? outline.item(atRow: outline.selectedRow) as? Item : nil
         var occurrences: [HeadingKey: Int] = [:]
         var ancestors: [Item] = []
-        var items: [Item] = []
+        items.removeAll(keepingCapacity: true)
         roots.removeAll()
         for heading in headings {
             let key = HeadingKey(title: heading.title, level: heading.level, file: heading.file)
@@ -123,12 +209,17 @@ final class TexOutlineController: NSViewController, NSOutlineViewDataSource, NSO
                 ancestors.removeLast()
             }
             if let parent = ancestors.last {
+                item.parent = parent
                 parent.children.append(item)
             } else {
                 roots.append(item)
             }
             ancestors.append(item)
             items.append(item)
+        }
+        // Include order may revisit a file. The editor's offsets are local to each file.
+        sectionsByFile = Dictionary(grouping: items, by: \.heading.file).mapValues { entries in
+            entries.sorted { $0.heading.range.location < $1.heading.range.location }
         }
 
         isReloading = true
@@ -152,9 +243,17 @@ final class TexOutlineController: NSViewController, NSOutlineViewDataSource, NSO
     }
 
     @objc private func navigate(_ sender: NSOutlineView) {
-        guard updateTask == nil, sender.clickedRow >= 0,
-              let item = sender.item(atRow: sender.clickedRow) as? Item else { return }
-        onNavigate?(item.heading)
+        activate(sender.clickedRow)
+    }
+
+    private func activate(_ row: Int) {
+        guard row >= 0, let item = outline.item(atRow: row) as? Item else { return }
+        if updateTask != nil {
+            // A click right after typing needs the refreshed source range.
+            pendingNavigation = item.id
+        } else {
+            onNavigate?(item.heading)
+        }
     }
 
     func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
@@ -183,6 +282,7 @@ final class TexOutlineController: NSViewController, NSOutlineViewDataSource, NSO
     func outlineViewItemDidCollapse(_ notification: Notification) {
         if let item = notification.userInfo?["NSObject"] as? Item, collapsingItem == item.id {
             collapsingItem = nil
+            updateVisibleAncestor(afterChanging: item)
         }
     }
 
@@ -192,6 +292,7 @@ final class TexOutlineController: NSViewController, NSOutlineViewDataSource, NSO
             collapsed.remove(item.id)
         }
         restoreExpandedItems(item.children)
+        if !isReloading { updateVisibleAncestor(afterChanging: item) }
     }
 
     func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {

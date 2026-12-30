@@ -9,6 +9,7 @@ struct CompilationResult: Sendable {
     let syncTeX: SyncTeXMap?
     let exportedPDF: URL?
     let pdfExportWarning: String?
+    let bibliography: String?
 }
 
 enum CompilationError: LocalizedError {
@@ -92,17 +93,34 @@ struct TectonicCompiler {
         source: String, fileURL: URL?, engineURL: URL?,
         projectRoot: URL? = nil, unsavedSources: [URL: String] = [:], untitledTypst: Bool = false
     ) async throws -> CompilationResult {
-        let run = CompilationRun()
         let typst = fileURL.map { $0.pathExtension.lowercased() == "typ" } ?? untitledTypst
-        let result: CompilationResult = try await withTaskCancellationHandler {
+        return try await perform { run in
+            let export = fileURL.flatMap(siblingPDFURL(for:)).map { destination in
+                Result { try SiblingPDFExport(destination: destination) }
+            }
+            return try withSnapshot(source: source, fileURL: fileURL, engineURL: engineURL,
+                                    projectRoot: projectRoot, unsavedSources: unsavedSources,
+                                    mode: typst ? .typst : .latex, run: run) { output in
+                try output.document(typst: typst, fileURL: fileURL, projectRoot: projectRoot, export: export, run: run)
+            }
+        }
+    }
+
+    /// A single TeX pass runs BibTeX on the current project, including unsaved files.
+    /// The temporary XDV never reaches the project. TeXpresso handles subsequent layout.
+    static func bibliography(source: String, target: URL, root: URL, sources: [URL: String], engine: URL) async throws -> String? {
+        try await perform { run in
+            try withSnapshot(source: source, fileURL: target, engineURL: engine, projectRoot: root,
+                             unsavedSources: sources, mode: .bibliography, run: run) { $0.bibliography }
+        }
+    }
+
+    private static func perform<T: Sendable>(_ operation: @escaping @Sendable (CompilationRun) throws -> T) async throws -> T {
+        let run = CompilationRun()
+        let result: T = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 DispatchQueue.global(qos: .userInitiated).async {
-                    continuation.resume(with: Result {
-                        try compileSnapshot(
-                            source: source, fileURL: fileURL, engineURL: engineURL,
-                            projectRoot: projectRoot, unsavedSources: unsavedSources, typst: typst, run: run
-                        )
-                    })
+                    continuation.resume(with: Result { try operation(run) })
                 }
             }
         } onCancel: {
@@ -117,18 +135,18 @@ struct TectonicCompiler {
             && (try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
     }
 
-    private static func compileSnapshot(
+    private enum Mode { case latex, typst, bibliography }
+
+    private static func withSnapshot<T>(
         source: String, fileURL: URL?, engineURL: URL?,
-        projectRoot: URL?, unsavedSources: [URL: String], typst: Bool, run: CompilationRun
-    ) throws -> CompilationResult {
+        projectRoot: URL?, unsavedSources: [URL: String], mode: Mode, run: CompilationRun,
+        consume: (BuildOutput) throws -> T
+    ) throws -> T {
+        let typst = mode == .typst
         try run.checkCancellation()
         let name = typst ? "Typst" : "Tectonic"
         guard let engine = engineURL ?? findEngine(typst: typst) else { throw CompilationError.engineNotFound(name) }
         guard isExecutable(engine) else { throw CompilationError.invalidEngine(name, engine) }
-
-        let export = fileURL.flatMap(siblingPDFURL(for:)).map { destination in
-            Result { try SiblingPDFExport(destination: destination) }
-        }
 
         let files = FileManager.default
         let directory = files.temporaryDirectory.appendingPathComponent("LocalTeX-\(UUID())", isDirectory: true)
@@ -160,10 +178,9 @@ struct TectonicCompiler {
             process.arguments = ["compile", "--root", root.path, "--diagnostic-format", "short", path, pdfURL.path]
         } else {
             process.currentDirectoryURL = workingDirectory
-            process.arguments = [
-                "--untrusted", "--color", "never", "--keep-intermediates", "--keep-logs",
-                "--synctex", "--outdir", resultDirectory.path, "-"
-            ]
+            let options = mode == .bibliography ? ["--outfmt", "xdv", "--reruns", "0"] : ["--synctex"]
+            process.arguments = ["--untrusted", "--color", "never", "--keep-intermediates", "--keep-logs"]
+                + options + ["--outdir", resultDirectory.path, "-"]
         }
         var input: FileHandle?
         if !typst || overlay == nil {
@@ -194,22 +211,47 @@ struct TectonicCompiler {
         guard process.terminationStatus == 0 else {
             throw CompilationError.failed(name, status: process.terminationStatus, log: log, diagnostics: diagnostics)
         }
-        guard let pdf = try? Data(contentsOf: pdfURL), pdf.starts(with: "%PDF-".utf8),
-              let document = CGPDFDocument(pdfURL as CFURL), document.numberOfPages > 0 else {
-            throw CompilationError.missingPDF(name, log: log, diagnostics: diagnostics)
+        return try consume(BuildOutput(resultDirectory: resultDirectory, workingDirectory: workingDirectory,
+                                       stagedProject: stagedProject, overlay: overlay, log: log, diagnostics: diagnostics))
+    }
+
+    private struct BuildOutput {
+        let resultDirectory: URL
+        let workingDirectory: URL
+        let stagedProject: URL
+        let overlay: ProjectOverlay?
+        let log: String
+        let diagnostics: [BuildDiagnostic]
+
+        var bibliography: String? {
+            let file = resultDirectory.appendingPathComponent("texput.bbl")
+            guard let data = try? Data(contentsOf: file) else { return nil }
+            return ProjectTextEncoding.decode(data)?.text
         }
-        let syncTeX = typst ? nil : ["texput.synctex.gz", "texput.synctex"].lazy
-            .compactMap { try? Data(contentsOf: resultDirectory.appendingPathComponent($0), options: .mappedIfSafe) }
-            .first.flatMap {
-                SyncTeXMap(data: $0, mainFile: fileURL, workingDirectory: workingDirectory,
-                           stagedProjectRoot: overlay == nil ? nil : stagedProject,
-                           originalProjectRoot: overlay?.root ?? projectRoot)
+
+        func document(typst: Bool, fileURL: URL?, projectRoot: URL?,
+                      export: Result<SiblingPDFExport, Error>?, run: CompilationRun) throws -> CompilationResult {
+            let name = typst ? "Typst" : "Tectonic"
+            let pdfURL = resultDirectory.appendingPathComponent("texput.pdf")
+            guard let pdf = try? Data(contentsOf: pdfURL), pdf.starts(with: "%PDF-".utf8),
+                  let document = CGPDFDocument(pdfURL as CFURL), document.numberOfPages > 0 else {
+                throw CompilationError.missingPDF(name, log: log, diagnostics: diagnostics)
             }
-        return try result(pdf: pdf, log: log, diagnostics: diagnostics, syncTeX: syncTeX, export: export, run: run)
+            let syncTeX = typst ? nil : ["texput.synctex.gz", "texput.synctex"].lazy
+                .compactMap { try? Data(contentsOf: resultDirectory.appendingPathComponent($0), options: .mappedIfSafe) }
+                .first.flatMap {
+                    SyncTeXMap(data: $0, mainFile: fileURL, workingDirectory: workingDirectory,
+                               stagedProjectRoot: overlay == nil ? nil : stagedProject,
+                               originalProjectRoot: overlay?.root ?? projectRoot)
+                }
+            return try TectonicCompiler.result(pdf: pdf, log: log, diagnostics: diagnostics, syncTeX: syncTeX,
+                                               export: export, run: run, bibliography: typst ? nil : bibliography)
+        }
     }
 
     static func result(pdf: Data, log: String, diagnostics: [BuildDiagnostic], syncTeX: SyncTeXMap?,
-                       export: Result<SiblingPDFExport, Error>?, run: CompilationRun) throws -> CompilationResult {
+                       export: Result<SiblingPDFExport, Error>?, run: CompilationRun,
+                       bibliography: String? = nil) throws -> CompilationResult {
         var diagnostics = diagnostics
         var exportedPDF: URL?
         var pdfExportWarning: String?
@@ -227,7 +269,7 @@ struct TectonicCompiler {
             }
         }
         return CompilationResult(pdfData: pdf, log: log, diagnostics: diagnostics, syncTeX: syncTeX,
-                                 exportedPDF: exportedPDF, pdfExportWarning: pdfExportWarning)
+                                 exportedPDF: exportedPDF, pdfExportWarning: pdfExportWarning, bibliography: bibliography)
     }
 
     private static func readLog(_ name: String, from directory: URL) -> String {

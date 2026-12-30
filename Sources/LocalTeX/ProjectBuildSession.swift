@@ -280,7 +280,7 @@ final class ProjectBuildSession {
             UserDefaults.standard.set(settings, forKey: Self.autoKey)
         }
         if isTypstLive {
-            updateWatch()
+            updateWatch(force: true)
         } else if automatic {
             scheduleBuild()
         } else {
@@ -367,7 +367,8 @@ final class ProjectBuildSession {
             publish()
         }
         live.start(executable: executable, tectonic: tectonic,
-                   sources: Self.openSources(in: root ?? target.deletingLastPathComponent()))
+                   sources: Self.openSources(in: root ?? target.deletingLastPathComponent()), projectRoot: root)
+        if compileTask != nil { live.bibliography?.beginExport() }
     }
 
     private func stopTeXpresso() {
@@ -467,6 +468,7 @@ final class ProjectBuildSession {
         let engine = UserDefaults.standard.string(forKey: isTypst ? AppDelegate.typstPathKey : AppDelegate.enginePathKey)
             .map { URL(fileURLWithPath: $0) }
         let startRevision = revision
+        liveTeX?.bibliography?.beginExport()
         phase = .building
         diagnostics = []
         exportedPDF = nil
@@ -527,7 +529,7 @@ final class ProjectBuildSession {
         if let exportedPDF { log += "\n\nSaved PDF to \(exportedPDF.path)." }
         if let pdfExportWarning { log += "\n\n\(pdfExportWarning)" }
         phase = builtRevision == revision ? .complete : .outdated
-        finishBuild()
+        finishBuild(currentResult: builtRevision == revision ? result : nil)
     }
 
     private func fail(_ error: Error) {
@@ -542,8 +544,9 @@ final class ProjectBuildSession {
         finishBuild()
     }
 
-    private func finishBuild() {
+    private func finishBuild(currentResult: CompilationResult? = nil) {
         compileTask = nil
+        liveTeX?.bibliography?.endExport(currentResult)
         publish()
         if compileAgain && automatic {
             compileAgain = false

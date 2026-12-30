@@ -42,6 +42,8 @@ final class WorkspaceController: NSViewController {
     private var lastSidebarWidth: CGFloat?
     private lazy var projectButton = WorkspaceToolbarButton(title: AppIdentity.displayName, symbol: "folder",
         showsChevron: true, target: self, action: #selector(showProjectMenu(_:)))
+    private lazy var backButton = WorkspaceToolbarButton(symbol: "chevron.left", target: self, action: #selector(goBack))
+    private lazy var forwardButton = WorkspaceToolbarButton(symbol: "chevron.right", target: self, action: #selector(goForward))
     private lazy var searchButton = WorkspaceToolbarButton(title: "Search Project", symbol: "magnifyingglass",
         restingBackground: true, target: self, action: #selector(showProjectSearch(_:)))
     private lazy var logButton = WorkspaceToolbarButton(symbol: "list.bullet.rectangle",
@@ -71,12 +73,17 @@ final class WorkspaceController: NSViewController {
     private let logModeControl = NSSegmentedControl()
     private let statusImage = NSImageView()
     private let statusLabel = NSTextField(labelWithString: "")
+    private lazy var positionButton = NSButton(title: "", target: self, action: #selector(promptForLine))
+    private lazy var sectionButton = NSButton(title: "", target: self, action: #selector(showSections))
+    private var outlineFile: URL?
     private var logHeight: NSLayoutConstraint?
     private var logHeaderHeight: NSLayoutConstraint?
     private var projectFolder: URL?
     private var fileURLObservation: NSKeyValueObservation?
     private var buildSession: ProjectBuildSession?
     private var projectSearch: ProjectSearchController?
+    private var sourceLinkTask: Task<Void, Never>?
+    private var linkNotice: String?
     private var autosaveWarning: String?
     private var externalFileNotice: String?
     private var isCreatingProjectEntry = false
@@ -153,6 +160,7 @@ final class WorkspaceController: NSViewController {
         view = root
         editor.usesLaTeXSyntax = canUseLaTeXCommands
         editor.usesTypstSyntax = document?.kind == .typst
+        editor.usesBibTeXSyntax = documentURL?.pathExtension.lowercased() == "bib"
 
         for pane in [fileTree, outline] as [NSViewController] {
             let item = NSSplitViewItem(viewController: pane)
@@ -191,6 +199,10 @@ final class WorkspaceController: NSViewController {
         ])
 
         editor.source = document?.source ?? ""
+        outlineFile = documentURL.map(ProjectBuildSession.normalized)
+        editor.onCaretChange = { [weak self] in self?.updateCaret() }
+        outline.onSectionChange = { [weak self] title in self?.updateSection(title) }
+        updateCaret()
         editor.documentUndoManager = document?.undoManager
         editor.onChange = { [weak self] source in
             guard let self else { return }
@@ -204,7 +216,7 @@ final class WorkspaceController: NSViewController {
             guard let input = self?.referenceInput() else { return [] }
             return await ProjectReferenceIndex.shared.candidates(for: kind, matching: query, in: input)
         }
-        editor.onLabelDefinition = { [weak self] label in self?.openLabelDefinition(label) }
+        editor.onSourceLink = { [weak self] link in self?.openSourceLink(link) }
         tabStrip.onSelect = { [weak self] id in self?.documentTabs?.select(id) }
         tabStrip.onClose = { [weak self] id in self?.documentTabs?.close(id) }
         fileTree.onChooseRoot = { [weak self] in self?.chooseProjectFolder() }
@@ -373,10 +385,17 @@ final class WorkspaceController: NSViewController {
         controller.view = surface
         let hint = NSTextField(labelWithString: "No file open")
         hint.textColor = AppPalette.secondaryText
-        let open = WorkspaceToolbarButton(title: "Open File…", symbol: "folder", restingBackground: true,
+        let open = WorkspaceToolbarButton(title: canSearchProject ? "Quick Open…" : "Open File…",
+                                          symbol: canSearchProject ? "doc.text.magnifyingglass" : "folder", restingBackground: true,
                                           target: self, action: #selector(openFileFromEmptyEditor(_:)))
-        open.toolTip = "Open File (⌘O)"
+        open.toolTip = canSearchProject ? "Quick Open (⌘P)" : "Open File (⌘O)"
         let actions = NSStackView(views: [hint, open])
+        if canNavigate(.reopen) {
+            let reopen = WorkspaceToolbarButton(title: "Reopen Closed File", symbol: "arrow.uturn.backward",
+                                                target: self, action: #selector(reopenClosedFile))
+            reopen.toolTip = "Reopen Closed File (⇧⌘T)"
+            actions.addArrangedSubview(reopen)
+        }
         actions.orientation = .vertical
         actions.alignment = .centerX
         actions.spacing = 10
@@ -390,7 +409,8 @@ final class WorkspaceController: NSViewController {
     }
 
     @objc private func openFileFromEmptyEditor(_ sender: Any?) {
-        (NSApp.delegate as? AppDelegate)?.openFile(sender)
+        if canSearchProject { showQuickOpen() }
+        else { (NSApp.delegate as? AppDelegate)?.openFile(sender) }
     }
 
     @objc func toggleSidebar(_ sender: Any?) {
@@ -426,6 +446,9 @@ final class WorkspaceController: NSViewController {
 
     private func documentLocationChanged(from previousURL: URL?) {
         guard previousURL?.standardizedFileURL.path != document?.fileURL?.standardizedFileURL.path else { return }
+        outlineFile = documentURL.map(ProjectBuildSession.normalized)
+        editor.usesBibTeXSyntax = documentURL?.pathExtension.lowercased() == "bib"
+        updateCaret()
         updateFileTree(refresh: true)
         let previousBuild = buildSession
         bindBuildSession()
@@ -639,28 +662,107 @@ final class WorkspaceController: NSViewController {
                                            untitledSource: file == nil ? editor.source : nil, currentFile: file)
     }
 
-    private func openLabelDefinition(_ label: String) {
+    private func openSourceLink(_ link: SourceLink) {
+        sourceLinkTask?.cancel()
+        setLinkNotice(nil)
         let input = referenceInput()
-        Task { [weak self] in
-            let definition = await ProjectReferenceIndex.shared.definition(of: label, in: input)
-            guard let self, let window = view.window, window.contentViewController === self else { return }
-            guard let definition else { NSSound.beep(); return }
-            if let file = definition.file, file != input.currentFile {
-                openProjectFile(file) { workspace in
-                    workspace.revealEditorIfNeeded()
-                    workspace.editor.reveal(definition.range)
-                }
-            } else {
-                revealEditorIfNeeded()
-                editor.reveal(definition.range)
+        let main = projectMainDocument
+        sourceLinkTask = Task { [weak self] in
+            let destination = await link.resolve(in: input, main: main)
+            guard !Task.isCancelled, let window = self?.view.window, window.contentViewController === self else { return }
+            guard let destination else {
+                self?.setLinkNotice("Couldn’t find “\(link.value)” in this project")
+                try? await Task.sleep(for: .seconds(3))
+                if !Task.isCancelled { self?.setLinkNotice(nil) }
+                return
             }
+            self?.jump(to: destination.file, range: destination.range)
         }
+    }
+
+    private func setLinkNotice(_ message: String?) {
+        guard linkNotice != message else { return }
+        linkNotice = message
+        if let buildSession { updateStatus(buildSession) }
+        else { updateStandaloneStatus() }
     }
 
     func activateProjectTab() { document?.showWindows() }
 
+    var navigationLocation: SourceNavigation.Location? {
+        guard let file = documentURL.map(ProjectHistory.normalized) else { return nil }
+        return .init(file: file, position: editorPosition, selectionLength: canEditSource ? editor.selectionLength : 0)
+    }
+
+    func canNavigate(_ direction: SourceNavigation.Direction) -> Bool {
+        documentTabs?.navigation.canGo(direction) == true && projectDirectory != nil && !hasMarkedText
+    }
+
+    @objc func goBack() { traverse(.back) }
+    @objc func goForward() { traverse(.forward) }
+    @objc func reopenClosedFile() { traverse(.reopen) }
+
+    private func updateNavigationButtons() {
+        backButton.isEnabled = canNavigate(.back)
+        forwardButton.isEnabled = canNavigate(.forward)
+    }
+
+    private func traverse(_ direction: SourceNavigation.Direction) {
+        guard let tabs = documentTabs, let root = projectDirectory.map(ProjectHistory.normalized),
+              view.window?.attachedSheet == nil, !hasMarkedText else { return }
+        let origin = navigationLocation
+        guard let next = tabs.navigation.begin(direction, from: origin, in: root) else {
+            updateNavigationButtons()
+            return
+        }
+        updateNavigationButtons()
+        let restore: (WorkspaceController) -> Void = { workspace in
+            tabs.navigation.finish(direction, from: origin, succeeded: workspace.documentTabs === tabs)
+            workspace.revealEditorIfNeeded()
+            workspace.focusEditor()
+            if let position = next.position, workspace.canEditSource {
+                workspace.editor.restoreEditorPosition(position, selectionLength: next.selectionLength)
+            }
+            workspace.updateNavigationButtons()
+        }
+        if origin?.file == next.file {
+            restore(self)
+        } else {
+            openProjectFile(next.file, onOpened: restore, onFailure: { [weak self] in
+                tabs.navigation.finish(direction, from: origin, succeeded: false)
+                self?.updateNavigationButtons()
+                NSSound.beep()
+            })
+        }
+    }
+
+    // Only deliberate jumps belong in the history. Tab switching and session
+    // restoration also use openProjectFile, but should leave both stacks alone.
+    private func jump(to file: URL?, range: NSRange? = nil, line: Int? = nil,
+                      onOpened: ((WorkspaceController) -> Void)? = nil) {
+        let origin = navigationLocation
+        let tabs = documentTabs
+        let reveal: (WorkspaceController) -> Void = { destination in
+            destination.revealEditorIfNeeded()
+            if let range, destination.canEditSource { destination.editor.reveal(range) }
+            else if let line, destination.canEditSource { destination.editor.goToLine(line) }
+            else { destination.focusEditor() }
+            if let tabs, destination.documentTabs === tabs {
+                tabs.navigation.rememberJump(from: origin, to: destination.navigationLocation)
+                destination.updateNavigationButtons()
+            }
+            onOpened?(destination)
+        }
+        if let file, ProjectHistory.normalized(file) != origin?.file {
+            openProjectFile(file, onOpened: reveal)
+        } else {
+            reveal(self)
+        }
+    }
+
     func updateFileTabs(_ tabs: [FileTabStrip.Tab], selected: ObjectIdentifier?) {
         tabStrip.update(tabs, selected: selected)
+        updateNavigationButtons()
     }
 
     func focusEditor() {
@@ -777,13 +879,6 @@ final class WorkspaceController: NSViewController {
 
     func stopCompilation() {
         buildSession?.stopCompilation()
-    }
-
-    func compileAtStartup() {
-        bindBuildSession()
-        guard let main = projectMainDocument, let buildSession, buildSession.target == main,
-              !buildSession.isTypst, buildSession.phase == .ready else { return }
-        buildSession.compile()
     }
 
     func restartTypstPreview() {
@@ -962,17 +1057,9 @@ final class WorkspaceController: NSViewController {
     }
 
     private func revealOutlineHeading(_ heading: TeXOutlineHeading) {
-        if let file = heading.file, documentURL.map(ProjectBuildSession.normalized) != file {
-            guard let root = fileTreeRoot.map(ProjectBuildSession.normalized),
-                  ProjectBuildSession.contains(file, in: root) else { return }
-            openProjectFile(file) { workspace in
-                workspace.revealEditorIfNeeded()
-                workspace.editor.reveal(heading.range)
-            }
-        } else {
-            revealEditorIfNeeded()
-            editor.reveal(heading.range)
-        }
+        if let file = heading.file, let root = fileTreeRoot.map(ProjectBuildSession.normalized),
+           !ProjectBuildSession.contains(file, in: root) { return }
+        jump(to: heading.file, range: heading.range)
     }
 
     @discardableResult
@@ -990,6 +1077,7 @@ final class WorkspaceController: NSViewController {
     }
 
     func closeWorkspace() {
+        sourceLinkTask?.cancel()
         projectSearch?.dismiss()
         discardNextPreview()
         if let document, document.kind.isEditable {
@@ -1012,22 +1100,35 @@ final class WorkspaceController: NSViewController {
         guard let root = fileTreeRoot, let parent = view.window else { return }
         guard parent.attachedSheet == nil else { return }
         let search = ProjectSearchController(root: root, openSources: ProjectBuildSession.openSources(in: root))
+        if canEditSource { search.initialQuery = editor.searchSelection }
         search.openSourcesProvider = { ProjectBuildSession.openSources(in: root) }
-        search.onNavigate = { [weak self] url, range in
-            self?.openProjectFile(url) { workspace in
-                workspace.revealEditorIfNeeded()
-                workspace.editor.reveal(range)
-            }
-        }
+        search.onNavigate = { [weak self] url, range in self?.jump(to: url, range: range) }
         projectSearch = search
         search.show(attachedTo: parent)
     }
 
-    func showQuickOpen() {
+    @objc func showSections() { showQuickOpen(query: "@") }
+
+    func showQuickOpen(query: String = "") {
         guard let root = fileTreeRoot, let parent = view.window, parent.attachedSheet == nil else { return }
         let openFiles = [documentURL].compactMap { $0 } + projectTabDocumentURLs
         let search = ProjectSearchController(root: root, openFiles: openFiles)
-        search.onOpenFile = { [weak self] url in self?.openProjectFile(url) }
+        search.initialQuery = query
+        search.currentSource = canEditSource ? outlineFile : nil
+        search.outlineProvider = { [weak self] in
+            guard let self else { return [] }
+            let typst = document?.kind == .typst
+            let source = typst ? editor.source : ""
+            let file = outlineFile
+            let snapshot = typst ? nil : projectOutlineSource()
+            let worker = Task.detached(priority: .userInitiated) {
+                if typst { return TypstSyntax.headings(in: source, file: file) }
+                return snapshot?.headings() ?? []
+            }
+            return await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+        }
+        search.onOpenFile = { [weak self] url, line in self?.jump(to: url, line: line) }
+        search.onNavigate = { [weak self] url, range in self?.jump(to: url, range: range) }
         projectSearch = search
         search.show(attachedTo: parent)
     }
@@ -1040,8 +1141,16 @@ final class WorkspaceController: NSViewController {
         if canUseLaTeXCommands { editor.completeCommand() }
     }
 
-    func promptForLine() {
+    func openLinkAtCaret() {
+        if canUseLaTeXCommands { editor.openLinkAtCaret() }
+    }
+
+    @objc func promptForLine() {
         guard canEditSource, let window = view.window else { return }
+        if canSearchProject && documentURL != nil {
+            showQuickOpen(query: ":")
+            return
+        }
         let alert = NSAlert()
         alert.messageText = "Go to Line"
         alert.addButton(withTitle: "Go")
@@ -1053,8 +1162,7 @@ final class WorkspaceController: NSViewController {
         Task {
             guard await alert.beginSheetModal(for: window) == .alertFirstButtonReturn,
                   let line = Int(field.stringValue.trimmingCharacters(in: .whitespaces)), line > 0 else { return }
-            revealEditorIfNeeded()
-            editor.goToLine(line)
+            jump(to: nil, line: line)
         }
     }
 
@@ -1267,7 +1375,9 @@ final class WorkspaceController: NSViewController {
     }
 
     private func updateStandaloneStatus() {
-        if let externalFileNotice {
+        if let linkNotice {
+            statusLabel.stringValue = linkNotice
+        } else if let externalFileNotice {
             statusLabel.stringValue = externalFileNotice
         } else if autosaveWarning != nil {
             statusLabel.stringValue = "Autosave failed"
@@ -1278,8 +1388,8 @@ final class WorkspaceController: NSViewController {
             default: statusLabel.stringValue = "Ready"
             }
         }
-        statusLabel.toolTip = externalFileNotice ?? autosaveWarning
-        let hasWarning = externalFileNotice != nil || autosaveWarning != nil
+        statusLabel.toolTip = linkNotice ?? externalFileNotice ?? autosaveWarning
+        let hasWarning = linkNotice != nil || externalFileNotice != nil || autosaveWarning != nil
         let symbol = hasWarning ? "exclamationmark.circle.fill" : "circle"
         statusImage.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
         statusImage.contentTintColor = hasWarning ? AppPalette.warning : AppPalette.secondaryText
@@ -1295,6 +1405,8 @@ final class WorkspaceController: NSViewController {
                                        "bolt.fill", AppPalette.accent)
         case .ready:
             (message, symbol, color) = ("Ready", "circle", AppPalette.secondaryText)
+        case .building where session.isTypstLive:
+            (message, symbol, color) = ("Starting preview…", "bolt.fill", AppPalette.accent)
         case .building:
             (message, symbol, color) = ("Compiling with \(session.engineName)…", "arrow.clockwise", AppPalette.accent)
         case .stopping:
@@ -1302,7 +1414,8 @@ final class WorkspaceController: NSViewController {
         case .stopped:
             (message, symbol, color) = ("Compilation stopped", "stop.circle", AppPalette.secondaryText)
         case .complete:
-            message = session.exportedPDF.map { "Saved \($0.lastPathComponent)" } ?? "Build complete"
+            message = session.exportedPDF.map { "Saved \($0.lastPathComponent)" }
+                ?? (session.isTypstLive ? "Ready" : "Build complete")
             if session.pdfExportWarning == nil {
                 (symbol, color) = ("checkmark.circle.fill", AppPalette.success)
             } else {
@@ -1324,7 +1437,7 @@ final class WorkspaceController: NSViewController {
         }
         let problemCount = session.diagnostics.count
         let problems = problemCount == 1 ? "1 problem" : "\(problemCount) problems"
-        let liveWarning = session.liveTeX?.warning ?? session.liveTeXFailure
+        let liveWarning = linkNotice ?? session.liveTeX?.warning ?? session.liveTeXFailure
         let liveLabel = session.liveTeX != nil ? "TeXpresso" : nil
         statusLabel.stringValue = [externalFileNotice, liveWarning, message, liveLabel, problemCount > 0 ? problems : nil, session.target?.lastPathComponent,
                                    session.automatic ? (session.isTypst ? "Live Preview" : "Auto-compile") : nil,
@@ -1630,17 +1743,8 @@ final class WorkspaceController: NSViewController {
             guard let root = projectDirectory.map(ProjectBuildSession.normalized),
                   ProjectBuildSession.contains(file, in: root), ProjectFileKind.detect(for: file)?.isEditable == true,
                   (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { return false }
-            openProjectFile(file) { workspace in
-                workspace.revealEditorIfNeeded()
-                workspace.editor.goToLine(line)
-                onOpened?(workspace)
-            }
-            return true
-        }
-        guard canEditSource else { return false }
-        revealEditorIfNeeded()
-        editor.goToLine(line)
-        onOpened?(self)
+        } else if !canEditSource { return false }
+        jump(to: file, line: line, onOpened: onOpened)
         return true
     }
 
@@ -1658,13 +1762,47 @@ final class WorkspaceController: NSViewController {
         logHeaderHeight?.constant = visible ? 32 : 0
     }
 
+    private func updateCaret() {
+        guard canEditSource, let caret = editor.caretInfo else { return }
+        if positionButton.title != caret.title { positionButton.title = caret.title }
+        outline.followCaret(file: outlineFile, offset: caret.offset, lineEnd: caret.lineEnd)
+    }
+
+    private func updateSection(_ title: String?) {
+        sectionButton.title = title ?? ""
+        sectionButton.toolTip = title.map { "\($0)\nGo to Section (⇧⌘P)" }
+        sectionButton.isHidden = title == nil || !canSearchProject || !canEditSource
+    }
+
     private func makeStatusBar() -> NSView {
         let statusBar = WorkspaceSurface(AppPalette.chrome)
         let line = WorkspaceSurface(AppPalette.rule)
         statusLabel.lineBreakMode = .byTruncatingTail
         statusLabel.font = .systemFont(ofSize: 11)
         statusLabel.textColor = AppPalette.secondaryText
-        for child in [line, statusImage, statusLabel] {
+        statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        sectionButton.image = NSImage(systemSymbolName: "list.bullet.indent", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 10, weight: .medium))
+        sectionButton.imagePosition = .imageLeading
+        sectionButton.imageHugsTitle = true
+        sectionButton.lineBreakMode = .byTruncatingTail
+        sectionButton.isHidden = true
+        sectionButton.setAccessibilityLabel("Go to Section")
+        positionButton.isHidden = !canEditSource
+        positionButton.setAccessibilityLabel("Go to Line")
+        positionButton.toolTip = "Go to Line (⇧⌘L)"
+        for button in [sectionButton, positionButton] {
+            button.bezelStyle = .accessoryBarAction
+            button.showsBorderOnlyWhileMouseInside = true
+            button.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+            button.contentTintColor = AppPalette.secondaryText
+        }
+        let details = NSStackView(views: [sectionButton, positionButton])
+        details.spacing = 6
+        details.alignment = .centerY
+        details.detachesHiddenViews = true
+        positionButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        for child in [line, statusImage, statusLabel, details] {
             child.translatesAutoresizingMaskIntoConstraints = false
             statusBar.addSubview(child)
         }
@@ -1679,7 +1817,10 @@ final class WorkspaceController: NSViewController {
             statusImage.heightAnchor.constraint(equalToConstant: 13),
             statusLabel.leadingAnchor.constraint(equalTo: statusImage.trailingAnchor, constant: 6),
             statusLabel.centerYAnchor.constraint(equalTo: statusBar.centerYAnchor),
-            statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: statusBar.trailingAnchor, constant: -14)
+            statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: details.leadingAnchor, constant: -12),
+            details.centerYAnchor.constraint(equalTo: statusBar.centerYAnchor),
+            details.trailingAnchor.constraint(equalTo: statusBar.trailingAnchor, constant: -9),
+            sectionButton.widthAnchor.constraint(lessThanOrEqualTo: statusBar.widthAnchor, multiplier: 0.24)
         ])
         return statusBar
     }
@@ -1689,6 +1830,11 @@ final class WorkspaceController: NSViewController {
                                                    action: #selector(toggleSidebar(_:)))
         sidebarButton.toolTip = "Toggle Sidebar (⌥⌘S)"
         sidebarButton.setAccessibilityLabel("Toggle Sidebar")
+        backButton.toolTip = "Go Back (⌘[)"
+        forwardButton.toolTip = "Go Forward (⌘])"
+        backButton.setAccessibilityLabel("Go Back")
+        forwardButton.setAccessibilityLabel("Go Forward")
+        updateNavigationButtons()
         projectButton.setAccessibilityIdentifier("ProjectMenu")
         searchButton.toolTip = "Search Project (⇧⌘F)"
         searchButton.setAccessibilityIdentifier("ProjectSearch")
@@ -1699,7 +1845,8 @@ final class WorkspaceController: NSViewController {
         layoutButton.setAccessibilityLabel("Layout Options")
         logButton.toolTip = "Build Log (⌘L)"
         logButton.setAccessibilityLabel("Build Log")
-        return WorkspaceTitleBar(sidebar: sidebarButton, project: projectButton, search: searchButton,
+        return WorkspaceTitleBar(sidebar: sidebarButton, back: backButton, forward: forwardButton,
+                                 project: projectButton, search: searchButton,
                                  layout: layoutButton, log: logButton)
     }
 

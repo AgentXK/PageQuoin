@@ -27,17 +27,20 @@ enum LaTeXCompletion {
         pattern: #"\\([A-Za-z]+)\*?\s*(?:\[[^\]\r\n]*\]\s*){0,2}\{([^{}]*)\z"#
     )
 
+    static func referenceKind(for command: String) -> ProjectReferenceKind? {
+        let name = command.lowercased()
+        if citationCommands.contains(name) { return .citation }
+        if referenceCommands.contains(name) { return .label }
+        return nil
+    }
+
     static func referenceMatch(in source: NSString, at caret: Int) -> ReferenceMatch? {
         guard caret > 0, caret <= source.length else { return nil }
         let lowerBound = max(0, caret - 2_048)
         let searchRange = NSRange(location: lowerBound, length: caret - lowerBound)
         guard let match = referenceArgument.firstMatch(in: source as String, range: searchRange),
-              isCode(in: source, before: match.range.location), isCode(in: source, before: caret) else { return nil }
-        let command = source.substring(with: match.range(at: 1)).lowercased()
-        let kind: ProjectReferenceKind
-        if citationCommands.contains(command) { kind = .citation }
-        else if referenceCommands.contains(command) { kind = .label }
-        else { return nil }
+              isCode(in: source, before: match.range.location), isCode(in: source, before: caret),
+              let kind = referenceKind(for: source.substring(with: match.range(at: 1))) else { return nil }
 
         let argument = match.range(at: 2)
         let comma = source.range(of: ",", options: .backwards, range: argument)

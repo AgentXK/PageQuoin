@@ -56,7 +56,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private var projectOpenTask: Task<Void, Never>?
     private var editorSettings: EditorSettingsController?
     private var receivedExternalOpen = false
-    private var startupBuildPending = true
+    private var startupRestorePending = true
     private var projectBeforeQuit: ProjectHistory.Project?
     private var isFinishingQuit = false
 
@@ -80,25 +80,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         NSApp.activate(ignoringOtherApps: true)
         Task { [weak self] in
             guard let self, !receivedExternalOpen, projectOpenTask == nil else { return }
-            if let visible = workspace ?? NSApp.orderedWindows.lazy.compactMap({
-                $0.contentViewController as? WorkspaceController
-            }).first {
-                finishStartupBuild(in: visible)
+            if workspace != nil || NSApp.orderedWindows.contains(where: { $0.contentViewController is WorkspaceController }) {
+                startupRestorePending = false
                 return
             }
             let controller = NSDocumentController.shared
             if let existing = controller.documents.first(where: { $0.fileURL != nil || $0.isDocumentEdited }) {
                 existing.showWindows()
-                finishStartupBuild(in: (existing as? TeXDocument)?.workspace)
             } else if let project = projectHistory.recentProjects().first {
                 // AppKit may prepare an invisible, unedited untitled document at launch.
                 for document in controller.documents { document.close() }
                 openProject(project)
+                return
             } else {
                 if let existing = controller.documents.first { existing.showWindows() }
                 else { controller.newDocument(nil) }
-                finishStartupBuild(in: nil)
             }
+            startupRestorePending = false
         }
     }
 
@@ -109,7 +107,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     func application(_ sender: NSApplication, openFiles filenames: [String]) {
         guard !filenames.isEmpty else { return }
-        let startupProjects = startupBuildPending ? projectHistory.recentProjects() : []
+        // A Finder launch can interrupt restoration of the last project.
+        let startupProjects = startupRestorePending ? projectHistory.recentProjects() : []
         receivedExternalOpen = true
         let pending = projectOpenTask
         pending?.cancel()
@@ -126,13 +125,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                     if failure == nil { failure = error }
                 }
             }
-            if startupBuildPending, let openedWorkspace, let directory = openedWorkspace.projectDirectory {
+            if startupRestorePending, let openedWorkspace, let directory = openedWorkspace.projectDirectory {
                 let root = ProjectHistory.normalized(directory)
                 if let state = startupProjects.first(where: { $0.directory == root })?.workspaceState {
                     openedWorkspace.restoreProjectWorkspace(state)
                 }
             }
-            finishStartupBuild(in: openedWorkspace)
+            startupRestorePending = false
             sender.reply(toOpenOrPrint: failure == nil ? .success : .failure)
             if let failure { sender.presentError(failure) }
         }
@@ -382,7 +381,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         if let window = existingWindow, window.attachedSheet != nil {
             if window.isMiniaturized { window.deminiaturize(nil) }
             window.makeKeyAndOrderFront(nil)
-            if !receivedExternalOpen { finishStartupBuild(in: window.contentViewController as? WorkspaceController) }
+            if !receivedExternalOpen { startupRestorePending = false }
             return
         }
         let existing = existingWindow?.contentViewController as? WorkspaceController
@@ -399,14 +398,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             if let restored, let session = snapshot(restored) {
                 projectHistory.record(session, replacingShared: true, reopeningAfter: removal)
             }
-            if !receivedExternalOpen { finishStartupBuild(in: restored) }
+            if !receivedExternalOpen { startupRestorePending = false }
         }
-    }
-
-    private func finishStartupBuild(in workspace: WorkspaceController?) {
-        guard startupBuildPending else { return }
-        startupBuildPending = false
-        if !isFinishingQuit { workspace?.compileAtStartup() }
     }
 
     private func restoreCaret(in workspace: WorkspaceController, file: URL, from project: ProjectHistory.Project) {
@@ -501,8 +494,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc private func toggleTeXpresso(_ sender: Any?) { workspace?.toggleTeXpresso(sender) }
     @objc private func searchProject(_ sender: Any?) { workspace?.showProjectSearch() }
     @objc private func quickOpen(_ sender: Any?) { workspace?.showQuickOpen() }
+    @objc private func goBack(_ sender: Any?) { workspace?.goBack() }
+    @objc private func goForward(_ sender: Any?) { workspace?.goForward() }
+    @objc private func reopenClosedFile(_ sender: Any?) { workspace?.reopenClosedFile() }
+    @objc private func showSections(_ sender: Any?) { workspace?.showSections() }
     @objc private func toggleComment(_ sender: Any?) { workspace?.toggleComment() }
     @objc private func completeCommand(_ sender: Any?) { workspace?.completeCommand() }
+    @objc private func openLinkAtCaret(_ sender: Any?) { workspace?.openLinkAtCaret() }
     @objc private func goToLine(_ sender: Any?) { workspace?.promptForLine() }
     @objc private func exportPDF(_ sender: Any?) { workspace?.exportPDF(sender) }
     @objc private func toggleSidebar(_ sender: Any?) { workspace?.toggleSidebar(sender) }
@@ -624,11 +622,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case #selector(findInDocument(_:)): workspace?.hasPDFFindFocus == true
             || NSApp.target(forAction: #selector(NSResponder.performTextFinderAction(_:))) != nil
         case #selector(findInPDF(_:)): workspace?.canSearchPDF == true
-        case #selector(searchProject(_:)), #selector(quickOpen(_:)): workspace?.canSearchProject == true
+        case #selector(searchProject(_:)), #selector(quickOpen(_:)), #selector(showSections(_:)):
+            workspace?.canSearchProject == true
+        case #selector(goBack(_:)): workspace?.canNavigate(.back) == true
+        case #selector(goForward(_:)): workspace?.canNavigate(.forward) == true
+        case #selector(reopenClosedFile(_:)): workspace?.canNavigate(.reopen) == true
         case #selector(toggleSidebar(_:)): workspace != nil
         case #selector(toggleLog(_:)), #selector(toggleAutoCompile(_:)): workspace?.hasBuildTarget == true
         case #selector(toggleComment(_:)): workspace?.canToggleComment == true
-        case #selector(completeCommand(_:)): workspace?.canUseLaTeXCommands == true
+        case #selector(completeCommand(_:)), #selector(openLinkAtCaret(_:)): workspace?.canUseLaTeXCommands == true
         case #selector(goToLine(_:)): workspace?.canEditSource == true
         case #selector(resetEngine(_:)):
             (item.representedObject as? String).flatMap { UserDefaults.standard.string(forKey: $0) } != nil
@@ -684,6 +686,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         file.addItem(recent)
         file.addItem(.separator())
         add(file, "Close File", #selector(closeFile(_:)), "w", target: self)
+        add(file, "Reopen Closed File", #selector(reopenClosedFile(_:)), "t", target: self, modifiers: [.command, .shift])
         add(file, "Save", #selector(NSDocument.save(_:)), "s")
         add(file, "Save As…", #selector(NSDocument.saveAs(_:)), "s", modifiers: [.command, .shift])
         add(file, "Export PDF…", #selector(exportPDF(_:)), "e", target: self, modifiers: [.command, .shift])
@@ -711,7 +714,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
         add(edit, "Find in PDF…", #selector(findInPDF(_:)), "f", target: self, modifiers: [.command, .option])
         add(edit, "Find in Project…", #selector(searchProject(_:)), "f", target: self, modifiers: [.command, .shift])
+        edit.addItem(.separator())
+        add(edit, "Go Back", #selector(goBack(_:)), "[", target: self)
+        add(edit, "Go Forward", #selector(goForward(_:)), "]", target: self)
+        add(edit, "Open Reference or File", #selector(openLinkAtCaret(_:)), "j", target: self, modifiers: [.control, .command])
+        add(edit, "Go to Section…", #selector(showSections(_:)), "p", target: self, modifiers: [.command, .shift])
         add(edit, "Go to Line…", #selector(goToLine(_:)), "l", target: self, modifiers: [.command, .shift])
+        edit.addItem(.separator())
         add(edit, "Toggle Line Comment", #selector(toggleComment(_:)), "/", target: self)
         add(edit, "Complete LaTeX Command", #selector(completeCommand(_:)), "\u{1b}", target: self, modifiers: [.option])
 

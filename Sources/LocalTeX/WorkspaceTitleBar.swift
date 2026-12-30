@@ -9,13 +9,19 @@ final class WorkspaceTitleBar: NSView {
     private let left: NSStackView
     private lazy var leftLeading = left.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.windowedInset)
 
-    init(sidebar: NSButton, project: NSButton, search: NSButton, layout: NSButton, log: NSButton) {
-        left = NSStackView(views: [sidebar, project])
+    init(sidebar: NSButton, back: NSButton, forward: NSButton, project: NSButton,
+         search: NSButton, layout: NSButton, log: NSButton) {
+        left = NSStackView(views: [sidebar, back, forward, project])
         super.init(frame: .zero)
         setAccessibilityIdentifier("WorkspaceTitleBar")
 
         let right = NSStackView(views: [search, layout, log])
         left.spacing = 4
+        left.setCustomSpacing(0, after: back)
+        project.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        for button in [sidebar, back, forward, search, layout, log] {
+            button.setContentCompressionResistancePriority(.required, for: .horizontal)
+        }
         right.spacing = 8
         for stack in [left, right] {
             stack.alignment = .centerY

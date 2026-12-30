@@ -23,8 +23,9 @@ final class ProjectSearchController: NSWindowController, NSSearchFieldDelegate, 
     private let status = NSTextField(labelWithString: "Enter text to search")
     private let navigateButton = NSButton(title: "Go to Match", target: nil, action: nil)
     private var searchTask: Task<Void, Never>?
-    private var catalogTask: Task<Void, Never>?
-    private var catalog: ProjectFileCatalog?
+    private var catalogTask: Task<ProjectFileCatalog, Never>?
+    private var sectionTask: Task<ProjectFileCatalog, Never>?
+    private var openWhenReady = false
     private var results: [ProjectSearchResult] = []
     private var selectedResult: ProjectSearchResult?
     private var replacementFiles: [ProjectReplacementFile] = []
@@ -34,9 +35,12 @@ final class ProjectSearchController: NSWindowController, NSSearchFieldDelegate, 
 
     private var showsReplacement: Bool { !mode.isFileSearch && replaceToggle.state == .on }
 
+    var initialQuery = ""
+    var currentSource: URL?
+    var outlineProvider: (() async -> [TeXOutlineHeading])?
     var openSourcesProvider: (() -> [URL: String])?
     var onNavigate: ((URL, NSRange) -> Void)?
-    var onOpenFile: ((URL) -> Void)?
+    var onOpenFile: ((URL, Int?) -> Void)?
 
     convenience init(root: URL, openSources: [URL: String]) {
         self.init(root: root, mode: .text(openSources))
@@ -63,32 +67,46 @@ final class ProjectSearchController: NSWindowController, NSSearchFieldDelegate, 
 
     func show(attachedTo parent: NSWindow) {
         guard let window, window.sheetParent == nil, parent.attachedSheet == nil else { return }
+        searchField.stringValue = initialQuery
         parent.beginSheet(window) { [weak self] response in
             guard let self else { return }
-            searchTask?.cancel()
-            catalogTask?.cancel()
+            cancelSearch()
             let result = selectedResult
             selectedResult = nil
             if response == .OK, let result {
                 DispatchQueue.main.async { [weak self] in
                     switch result {
                     case let .text(match): self?.onNavigate?(match.url, match.range)
-                    case let .file(entry): self?.onOpenFile?(entry.url)
+                    case let .file(entry, line):
+                        if let range = entry.sectionRange { self?.onNavigate?(entry.url, range) }
+                        else { self?.onOpenFile?(entry.url, line) }
                     case .replacementFile: break
                     }
                 }
             }
         }
-        if case let .files(openFiles) = mode { loadFileCatalog(openFiles: openFiles) }
+        if mode.isFileSearch || !initialQuery.isEmpty { queryChanged(searchField) }
+        if mode.isFileSearch, !initialQuery.isEmpty {
+            window.makeFirstResponder(searchField)
+            (searchField.currentEditor() as? NSTextView)?.setSelectedRange(NSRange(location: initialQuery.utf16.count, length: 0))
+        }
     }
 
     @objc func dismiss() {
         guard !isApplyingReplacement else { return }
-        searchTask?.cancel()
-        catalogTask?.cancel()
+        cancelSearch()
         if let window, let parent = window.sheetParent {
             parent.endSheet(window, returnCode: .cancel)
         }
+    }
+
+    private func cancelSearch() {
+        searchTask?.cancel()
+        searchTask = nil
+        catalogTask?.cancel()
+        catalogTask = nil
+        sectionTask?.cancel()
+        sectionTask = nil
     }
 
     private func installContent(in window: NSWindow) {
@@ -97,8 +115,8 @@ final class ProjectSearchController: NSWindowController, NSSearchFieldDelegate, 
         let content = NSView()
         window.contentView = content
 
-        searchField.placeholderString = mode.isFileSearch ? "Type a file name or path" : "Search text files in this project"
-        searchField.setAccessibilityLabel(mode.isFileSearch ? "File name or path" : "Search project")
+        searchField.placeholderString = mode.isFileSearch ? "File name or path, @section, :line" : "Search text files in this project"
+        searchField.setAccessibilityLabel(mode.isFileSearch ? "File, section or line" : "Search project")
         searchField.sendsSearchStringImmediately = true
         searchField.target = self
         searchField.action = #selector(queryChanged(_:))
@@ -150,7 +168,7 @@ final class ProjectSearchController: NSWindowController, NSSearchFieldDelegate, 
         table.delegate = self
         table.target = self
         table.doubleAction = #selector(navigate(_:))
-        table.setAccessibilityLabel(mode.isFileSearch ? "Matching files" : "Search results")
+        table.setAccessibilityLabel(mode.isFileSearch ? "Quick Open results" : "Search results")
         let scroll = NSScrollView()
         scroll.borderType = .bezelBorder
         scroll.backgroundColor = AppPalette.editor
@@ -196,7 +214,7 @@ final class ProjectSearchController: NSWindowController, NSSearchFieldDelegate, 
     @objc private func queryChanged(_ sender: NSSearchField) {
         switch mode {
         case let .text(openSources): searchText(sender.stringValue, openSources: openSources)
-        case .files: searchFileNames(sender.stringValue)
+        case let .files(openFiles): quickOpen(QuickOpenQuery(sender.stringValue), openFiles: openFiles)
         }
     }
 
@@ -269,48 +287,77 @@ final class ProjectSearchController: NSWindowController, NSSearchFieldDelegate, 
         if skipped > 0 { status.toolTip = "Some files were too large or could not be read." }
     }
 
-    private func loadFileCatalog(openFiles: [URL]) {
-        catalogTask?.cancel()
-        catalog = nil
-        replaceResults([])
-        status.stringValue = "Finding project files…"
-        let root = root
-        catalogTask = Task { [weak self] in
-            let work = Task.detached(priority: .userInitiated) {
-                ProjectFileCatalog.load(root: root, openFiles: openFiles)
-            }
-            let catalog = await withTaskCancellationHandler {
-                await work.value
-            } onCancel: {
-                work.cancel()
-            }
-            guard !Task.isCancelled, let self else { return }
-            self.catalog = catalog
-            searchFileNames(searchField.stringValue)
-        }
-    }
-
-    private func searchFileNames(_ query: String) {
+    // A sheet owns one lazy snapshot of each source. Switching between filenames
+    // and headings reuses them, even if the initial lookup is still running.
+    private func quickOpen(_ query: QuickOpenQuery, openFiles: [URL]) {
         searchTask?.cancel()
+        searchTask = nil
+        openWhenReady = false
         replaceResults([])
-        guard let catalog else { return }
-        guard !catalog.inaccessible else {
-            status.stringValue = "Could not read the project folder"
+        let root = root
+        let index: Task<ProjectFileCatalog, Never>
+        let filter: String
+        let line: Int?
+        let sections: Bool
+        navigateButton.title = "Go"
+        switch query {
+        case .missingLine:
+            status.stringValue = "Enter a positive line number, e.g. :42 or main.tex:42"
             return
+        case let .currentLine(number):
+            guard let currentSource, let kind = ProjectFileKind.detect(for: currentSource), kind.isEditable else {
+                status.stringValue = "Open a text file to jump to a line"
+                return
+            }
+            let entry = ProjectFileCatalog.Entry(url: currentSource, relativeTo: root, kind: kind)
+            replaceResults([.file(entry, line: number)])
+            status.stringValue = "Jump to line \(number) in the current file"
+            return
+        case let .sections(text):
+            filter = text
+            sections = true
+            line = nil
+            if let sectionTask {
+                index = sectionTask
+            } else {
+                index = Task { [outlineProvider, currentSource] in
+                    let headings = await outlineProvider?() ?? []
+                    guard !Task.isCancelled else { return ProjectFileCatalog() }
+                    return await ProjectFileCatalog.sections(headings, root: root, current: currentSource)
+                }
+                sectionTask = index
+            }
+        case let .files(text, number):
+            filter = text
+            sections = false
+            line = number
+            if number == nil { navigateButton.title = "Open" }
+            if let catalogTask {
+                index = catalogTask
+            } else {
+                index = Task.detached(priority: .userInitiated) {
+                    ProjectFileCatalog.load(root: root, openFiles: openFiles)
+                }
+                catalogTask = index
+            }
         }
         status.stringValue = "Searching…"
         searchTask = Task { [weak self] in
-            let work = Task.detached(priority: .userInitiated) { catalog.search(query) }
-            let batch = await withTaskCancellationHandler {
-                await work.value
-            } onCancel: {
-                work.cancel()
-            }
+            let catalog = await index.value
+            guard !Task.isCancelled else { return }
+            let batch = await catalog.search(filter, editableOnly: line != nil)
             guard !Task.isCancelled, let self else { return }
-            replaceResults(batch.entries.map(ProjectSearchResult.file))
-            let count = batch.total == 1 ? "1 file" : "\(batch.total) files"
+            searchTask = nil
+            replaceResults(batch.entries.map { .file($0, line: line) })
+            let kind = sections ? "section" : "file"
+            let count = batch.total == 1 ? "1 \(kind)" : "\(batch.total) \(kind)s"
             let summary = batch.entries.count < batch.total ? "Showing \(batch.entries.count) of \(count)" : count
-            status.stringValue = catalog.limited ? summary + " · Project scan limit reached" : summary
+            if catalog.inaccessible { status.stringValue = "Could not read the project folder" }
+            else if catalog.limited { status.stringValue = summary + " · Project scan limit reached" }
+            else if sections && batch.total == 0 { status.stringValue = filter.isEmpty ? "No section headings" : "No matching sections" }
+            else if let line { status.stringValue = "\(summary) · Jump to line \(line)" }
+            else { status.stringValue = summary + (sections ? " · ↑↓ Select   ↩ Go" : " · main.tex:42   :42   @section") }
+            if openWhenReady { navigate(nil) }
         }
     }
 
@@ -350,7 +397,8 @@ final class ProjectSearchController: NSWindowController, NSSearchFieldDelegate, 
             queryChanged(searchField)
             return true
         case #selector(NSResponder.insertNewline(_:)):
-            navigate(control)
+            if mode.isFileSearch && searchTask != nil { openWhenReady = true }
+            else { navigate(control) }
             return true
         case #selector(NSResponder.cancelOperation(_:)) where mode.isFileSearch:
             dismiss()
@@ -530,28 +578,31 @@ final class ProjectSearchController: NSWindowController, NSSearchFieldDelegate, 
 
 private enum ProjectSearchResult {
     case text(ProjectMatch)
-    case file(ProjectFileCatalog.Entry)
+    case file(ProjectFileCatalog.Entry, line: Int?)
     case replacementFile(ProjectReplacementFile)
 }
 
-private struct ProjectFileCatalog: Sendable {
+struct ProjectFileCatalog: Sendable {
     struct Entry: Sendable {
         let url: URL
         let path: String
         let symbol: String
+        let title: String
+        let isEditable: Bool
+        let sectionRange: NSRange?
         let foldedName: String
         let foldedPath: String
 
-        init(url: URL, relativeTo root: URL, kind: ProjectFileKind) {
+        init(url: URL, relativeTo root: URL, kind: ProjectFileKind, heading: TeXOutlineHeading? = nil, parent: String? = nil) {
             self.url = url
-            path = url.pathComponents.dropFirst(root.pathComponents.count).joined(separator: "/")
-            symbol = kind.symbol
-            foldedName = Self.fold(url.lastPathComponent)
-            foldedPath = Self.fold(path)
-        }
-
-        static func fold(_ text: String) -> String {
-            text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: .current)
+            let relative = url.pathComponents.dropFirst(root.pathComponents.count).joined(separator: "/")
+            path = parent.map { relative + "  ›  " + $0 } ?? relative
+            symbol = heading == nil ? kind.symbol : "list.bullet"
+            title = heading?.title ?? url.lastPathComponent
+            isEditable = kind.isEditable
+            sectionRange = heading?.range
+            foldedName = QuickOpenMatcher.fold(title)
+            foldedPath = heading == nil ? QuickOpenMatcher.fold(relative) : foldedName
         }
     }
 
@@ -599,26 +650,34 @@ private struct ProjectFileCatalog: Sendable {
         return catalog
     }
 
-    func search(_ query: String) -> (entries: [Entry], total: Int) {
-        let query = Entry.fold(query.trimmingCharacters(in: .whitespacesAndNewlines))
-        guard !query.isEmpty else { return (Array(entries.prefix(Self.resultLimit)), entries.count) }
-        let words = query.split(whereSeparator: \.isWhitespace)
-        var ordered = Array(repeating: [Entry](), count: 6)
-        var total = 0
-        for entry in entries {
-            guard !Task.isCancelled else { return ([], 0) }
-            let priority: Int
-            if entry.foldedName == query { priority = 0 }
-            else if entry.foldedName.hasPrefix(query) { priority = 1 }
-            else if entry.foldedName.contains(query) { priority = 2 }
-            else if entry.foldedPath.hasPrefix(query) { priority = 3 }
-            else if entry.foldedPath.contains(query) { priority = 4 }
-            else if words.count > 1, words.allSatisfy({ entry.foldedPath.contains($0) }) { priority = 5 }
-            else { continue }
-            total += 1
-            if ordered[priority].count < Self.resultLimit { ordered[priority].append(entry) }
+    static func sections(_ headings: [TeXOutlineHeading], root: URL, current: URL?) async -> Self {
+        var catalog = Self()
+        var ancestors: [TeXOutlineHeading] = []
+        let root = ProjectHistory.normalized(root)
+        for heading in headings {
+            guard !Task.isCancelled else { return Self() }
+            guard let file = heading.file ?? current else { continue }
+            while let parent = ancestors.last, parent.level >= heading.level { ancestors.removeLast() }
+            catalog.entries.append(Entry(url: file, relativeTo: root, kind: .text,
+                                         heading: heading, parent: ancestors.last?.title))
+            ancestors.append(heading)
         }
-        return (Array(ordered.joined().prefix(Self.resultLimit)), total)
+        return catalog
+    }
+
+    func search(_ query: String, editableOnly: Bool = false) async -> (entries: [Entry], total: Int) {
+        if query.isEmpty && !editableOnly { return (Array(entries.prefix(Self.resultLimit)), entries.count) }
+        let matcher = QuickOpenMatcher(query)
+        var matches: [(rank: (Int, Int), index: Int)] = []
+        for (index, entry) in entries.enumerated() {
+            guard !Task.isCancelled else { return ([], 0) }
+            if editableOnly && !entry.isEditable { continue }
+            if let rank = matcher.rank(name: entry.foldedName, path: entry.foldedPath) {
+                matches.append((rank, index))
+            }
+        }
+        matches.sort { $0.rank < $1.rank }
+        return (matches.prefix(Self.resultLimit).map { entries[$0.index] }, matches.count)
     }
 }
 
@@ -825,21 +884,22 @@ private final class SearchMatchCell: NSTableCellView {
             let description = [path.stringValue, snippet.stringValue, replacementSnippet.stringValue].filter { !$0.isEmpty }
             toolTip = description.joined(separator: "\n")
             setAccessibilityLabel(description.joined(separator: ", "))
-        case let .file(entry):
+        case let .file(entry, line):
             icon.isHidden = false
             replacementSnippet.isHidden = true
             icon.image = NSImage(systemSymbolName: entry.symbol, accessibilityDescription: nil)
             labelLeading.constant = 36
-            let name = entry.url.lastPathComponent
-            let isNested = entry.path != name
-            labelTop.constant = isNested ? 4 : 12
+            let hasSubtitle = entry.sectionRange != nil || entry.path != entry.title
+            labelTop.constant = hasSubtitle ? 4 : 12
             path.font = .systemFont(ofSize: 12, weight: .semibold)
-            path.stringValue = name
+            path.stringValue = entry.title + (line.map { "  ·  Line \($0)" } ?? "")
             snippet.font = .systemFont(ofSize: 11)
+            snippet.textColor = AppPalette.secondaryText
             snippet.lineBreakMode = .byTruncatingMiddle
-            snippet.stringValue = isNested ? entry.path : ""
-            toolTip = entry.path
-            setAccessibilityLabel(entry.path)
+            snippet.stringValue = hasSubtitle ? entry.path : ""
+            let description = hasSubtitle ? path.stringValue + "\n" + entry.path : path.stringValue
+            toolTip = description
+            setAccessibilityLabel(description)
         case .replacementFile:
             break
         }

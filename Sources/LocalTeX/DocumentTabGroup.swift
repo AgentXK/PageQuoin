@@ -24,6 +24,7 @@ final class DocumentTabGroup: NSObject {
     private var deferredOpenings: [() -> Void] = []
 
     var workspaceLayout: WorkspaceLayout = .split
+    var navigation = SourceNavigation()
     var pendingProjectPDF: ProjectHistory.PDFPosition?
     var documents: [TeXDocument] { members.compactMap(\.document) }
     var canSwitchTabs: Bool { documents.count > 1 && canStartClose }
@@ -38,6 +39,7 @@ final class DocumentTabGroup: NSObject {
 
     func add(_ document: TeXDocument) {
         members.append(Member(document))
+        if let file = document.fileURL { navigation.didOpen(ProjectHistory.normalized(file)) }
         refresh()
     }
 
@@ -196,6 +198,9 @@ final class DocumentTabGroup: NSObject {
     }
 
     func remove(_ document: TeXDocument, keepingProjectWindow: Bool) {
+        if keepingProjectWindow, let location = document.workspace?.navigationLocation {
+            navigation.rememberClosed(location)
+        }
         let previous = documents
         members.removeAll { $0.document == nil || $0.document === document }
         if active === document, !documents.isEmpty {

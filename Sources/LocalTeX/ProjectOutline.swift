@@ -113,9 +113,6 @@ private enum TeXOutlineParser {
         "part": 0, "chapter": 1, "section": 2, "subsection": 3,
         "subsubsection": 4, "paragraph": 5, "subparagraph": 6
     ]
-    private static let verbatimEnvironments: Set = [
-        "verbatim", "verbatim*", "Verbatim", "BVerbatim", "LVerbatim", "lstlisting", "minted", "comment"
-    ]
     private static let textFormatting: Set = [
         "emph", "textbf", "textit", "textup", "textsl", "textsc",
         "textrm", "textsf", "texttt", "textnormal", "underline", "mbox"
@@ -135,7 +132,7 @@ private enum TeXOutlineParser {
                 scanner.skipTrivia()
                 guard let range = scanner.readGroup() else { continue }
                 let environment = scanner.source.substring(with: range)
-                if command == "begin" && verbatimEnvironments.contains(environment) {
+                if command == "begin" && TeXScanner.verbatimEnvironments.contains(environment) {
                     scanner.skipVerbatimEnvironment(environment)
                 } else if environment == "document" {
                     if command == "end" && insideDocument { break }
@@ -213,6 +210,9 @@ private enum TeXOutlineParser {
 }
 
 struct TeXScanner {
+    static let verbatimEnvironments: Set = [
+        "verbatim", "verbatim*", "Verbatim", "BVerbatim", "LVerbatim", "lstlisting", "minted", "comment"
+    ]
     static let backslash: UInt16 = 0x5C
     static let comment: UInt16 = 0x25
     static let leftBrace: UInt16 = 0x7B

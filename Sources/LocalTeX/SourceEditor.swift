@@ -1,11 +1,12 @@
 import AppKit
 
 @MainActor
-final class SourceEditorController: NSViewController, NSTextViewDelegate {
+final class SourceEditorController: NSViewController, NSTextViewDelegate, @preconcurrency NSTextStorageDelegate {
     private let textView = LaTeXTextView(usingTextLayoutManager: false)
     private var lineStarts = SourceLineStarts("")
     private var lineNumbers: LineNumberRuler?
     private var highlightTask: Task<Void, Never>?
+    private var pendingHighlight: NSRange?
     private var isSettingSource = false
     private var typographyPending = false
 
@@ -15,9 +16,34 @@ final class SourceEditorController: NSViewController, NSTextViewDelegate {
         get { textView.referenceCandidates }
         set { textView.referenceCandidates = newValue }
     }
-    var onLabelDefinition: ((String) -> Void)? {
-        get { textView.onLabelDefinition }
-        set { textView.onLabelDefinition = newValue }
+    var onSourceLink: ((SourceLink) -> Void)? {
+        get { textView.onSourceLink }
+        set { textView.onSourceLink = newValue }
+    }
+    var onCaretChange: (() -> Void)?
+    var selectionLength: Int { textView.selectedRange().length }
+    var searchSelection: String {
+        let range = textView.selectedRange()
+        guard range.location != NSNotFound, (1...512).contains(range.length), !hasMarkedText,
+              let text = textView.textStorage?.mutableString.substring(with: range),
+              !text.contains(where: \.isNewline), text.contains(where: { !$0.isWhitespace }) else { return "" }
+        return text
+    }
+
+    var caretInfo: (offset: Int, lineEnd: Int, title: String)? {
+        let range = textView.selectedRange()
+        guard let text = textView.textStorage?.mutableString, range.location != NSNotFound,
+              NSMaxRange(range) <= text.length else { return nil }
+        let line = lineStarts.index(containing: range.location)
+        let start = lineStarts.offsets[line]
+        let end = line + 1 < lineStarts.offsets.count ? lineStarts.offsets[line + 1] - 1 : text.length
+        let column = text.substring(with: NSRange(location: start, length: range.location - start)).count + 1
+        var title = "Ln \(line + 1), Col \(column)"
+        if range.length > 0 {
+            let lines = lineStarts.index(containing: NSMaxRange(range) - 1) - line + 1
+            title += lines > 1 ? "  ·  \(lines) lines" : "  ·  \(text.substring(with: range).count) selected"
+        }
+        return (range.location, end, title)
     }
     var onImageDrop: (([URL], Int) -> Bool)? {
         get { textView.onImageDrop }
@@ -34,6 +60,13 @@ final class SourceEditorController: NSViewController, NSTextViewDelegate {
         set { textView.usesLaTeXSyntax = newValue }
     }
     var usesTypstSyntax = false
+    var usesBibTeXSyntax = false {
+        didSet {
+            guard oldValue != usesBibTeXSyntax, isViewLoaded else { return }
+            pendingHighlight = NSRange(location: 0, length: textView.textStorage?.length ?? 0)
+            scheduleHighlighting()
+        }
+    }
 
     var source: String {
         get { textView.string }
@@ -47,6 +80,7 @@ final class SourceEditorController: NSViewController, NSTextViewDelegate {
             isSettingSource = false
             textView.setSelectedRange(NSRange(location: 0, length: 0))
             updateLineNumbers()
+            pendingHighlight = NSRange(location: 0, length: newValue.utf16.count)
             scheduleHighlighting()
         }
     }
@@ -89,9 +123,11 @@ final class SourceEditorController: NSViewController, NSTextViewDelegate {
         }
         textView.setAccessibilityLabel("Source editor")
         textView.delegate = self
+        textView.textStorage?.delegate = self
         textView.onUnmark = { [weak self] in
-            guard let self, typographyPending else { return }
-            applyTypography()
+            guard let self else { return }
+            if typographyPending { applyTypography() }
+            if pendingHighlight != nil { scheduleHighlighting() }
         }
         applyTypography()
 
@@ -140,14 +176,16 @@ final class SourceEditorController: NSViewController, NSTextViewDelegate {
                      normalizedCaretOffset: SharedProjectStore.normalizedCaretOffset(location, in: textView.string))
     }
 
-    func restoreEditorPosition(_ position: ProjectHistory.EditorPosition) {
+    func restoreEditorPosition(_ position: ProjectHistory.EditorPosition, selectionLength: Int = 0) {
         let text = textView.string
         let source = text as NSString
         let saved = position.normalizedCaretOffset.map { SharedProjectStore.rawCaretOffset($0, in: text) }
             ?? position.caretOffset
         let offset = min(max(0, saved), source.length)
         let location = offset < source.length ? source.rangeOfComposedCharacterSequence(at: offset).location : offset
-        let range = NSRange(location: location, length: 0)
+        let length = min(selectionLength, source.length - location)
+        let range = length == 0 ? NSRange(location: location, length: 0)
+            : source.rangeOfComposedCharacterSequences(for: NSRange(location: location, length: length))
         textView.setSelectedRange(range, affinity: position.upstreamAffinity == true ? .upstream : .downstream,
                                   stillSelecting: false)
         restoreEditorScroll(position)
@@ -201,6 +239,13 @@ final class SourceEditorController: NSViewController, NSTextViewDelegate {
         guard !textView.hasMarkedText() else { return }
         focusEditor()
         textView.complete(nil)
+    }
+
+    func openLinkAtCaret() {
+        guard !hasMarkedText, let link = SourceLink.at(textView.selectedRange().location, in: textView.string as NSString)
+        else { NSSound.beep(); return }
+        textView.dismissCompletion()
+        onSourceLink?(link)
     }
 
     func toggleComment() {
@@ -304,6 +349,7 @@ final class SourceEditorController: NSViewController, NSTextViewDelegate {
 
     func textViewDidChangeSelection(_ notification: Notification) {
         textView.dismissCompletionIfCaretMoved()
+        if !isSettingSource { onCaretChange?() }
         if textView.redrawCurrentLine() {
             lineNumbers?.needsDisplay = true
         }
@@ -343,10 +389,26 @@ final class SourceEditorController: NSViewController, NSTextViewDelegate {
         lineStarts = SourceLineStarts(textView.string)
         lineNumbers?.update(lineStarts)
         textView.lineStarts = lineStarts
+        onCaretChange?()
+    }
+
+    func textStorage(_ textStorage: NSTextStorage, didProcessEditing editedMask: NSTextStorageEditActions,
+                     range editedRange: NSRange, changeInLength delta: Int) {
+        guard !isSettingSource, editedMask.contains(.editedCharacters),
+              usesLaTeXSyntax || usesTypstSyntax || usesBibTeXSyntax else { return }
+        if let pendingHighlight {
+            // Edits can be coalesced in either order. A change before the
+            // pending region also moves its trailing edge by delta.
+            let start = min(pendingHighlight.location, editedRange.location)
+            let end = max(NSMaxRange(editedRange), NSMaxRange(pendingHighlight) + delta)
+            self.pendingHighlight = NSRange(location: start, length: end - start)
+        } else {
+            pendingHighlight = editedRange
+        }
     }
 
     private func scheduleHighlighting() {
-        guard usesLaTeXSyntax || usesTypstSyntax else { return }
+        guard usesLaTeXSyntax || usesTypstSyntax || usesBibTeXSyntax || pendingHighlight != nil else { return }
         highlightTask?.cancel()
         highlightTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(65))
@@ -356,15 +418,23 @@ final class SourceEditorController: NSViewController, NSTextViewDelegate {
     }
 
     private func highlightSource() {
-        guard !textView.hasMarkedText(), let layoutManager = textView.layoutManager else { return }
-        let contents = textView.string
-        let fullRange = NSRange(location: 0, length: contents.utf16.count)
-        guard fullRange.length > 0 else { return }
+        guard !textView.hasMarkedText(), let layoutManager = textView.layoutManager,
+              let source = textView.textStorage?.mutableString else { return }
+        var range = NSRange(location: 0, length: source.length)
+        // TeX tokens here are line-local. Include both halves of a split
+        // line so a new line after a comment loses the old comment color.
+        // Typst can have multi-line comments and raw blocks.
+        if !usesTypstSyntax, var dirty = pendingHighlight, NSMaxRange(dirty) <= source.length {
+            if NSMaxRange(dirty) < source.length { dirty.length += 1 }
+            range = source.lineRange(for: dirty)
+        }
+        pendingHighlight = nil
+        guard range.length > 0 else { return }
 
         // Temporary colors leave the source, undo history and clipboard text intact.
-        layoutManager.removeTemporaryAttribute(.foregroundColor, forCharacterRange: fullRange)
+        layoutManager.removeTemporaryAttribute(.foregroundColor, forCharacterRange: range)
         if usesTypstSyntax {
-            TypstSyntax.enumerate(in: contents) { kind, range in
+            TypstSyntax.enumerate(in: textView.string) { kind, range in
                 let color: NSColor
                 switch kind {
                 case .comment: color = AppPalette.syntaxComment
@@ -376,23 +446,27 @@ final class SourceEditorController: NSViewController, NSTextViewDelegate {
             }
             return
         }
-        Self.tokens.enumerateMatches(in: contents, range: fullRange) { match, _, _ in
+        guard usesLaTeXSyntax || usesBibTeXSyntax else { return }
+        let tokens = usesBibTeXSyntax ? Self.bibTokens : Self.tokens
+        let colors = [AppPalette.syntaxComment, AppPalette.syntaxCommand, AppPalette.syntaxMath, AppPalette.syntaxArgument]
+        let contents = source.substring(with: range)
+        tokens.enumerateMatches(in: contents, range: NSRange(location: 0, length: range.length)) { match, _, _ in
             guard let match else { return }
-            let group = (1..<match.numberOfRanges).first { match.range(at: $0).location != NSNotFound }
-            let color: NSColor
-            switch group {
-            case 1: color = AppPalette.syntaxComment
-            case 2: color = AppPalette.syntaxMath
-            case 3: color = AppPalette.syntaxCommand
-            default: color = AppPalette.syntaxArgument
+            for group in 1..<match.numberOfRanges {
+                var span = match.range(at: group)
+                guard span.location != NSNotFound else { continue }
+                span.location += range.location
+                layoutManager.addTemporaryAttribute(.foregroundColor, value: colors[group - 1], forCharacterRange: span)
             }
-            layoutManager.addTemporaryAttribute(.foregroundColor, value: color, forCharacterRange: match.range)
         }
     }
 
     // Escaped symbols are consumed as commands before they can start comments or math.
     private static let tokens = try! NSRegularExpression(
-        pattern: #"(%[^\r\n]*)|(\${1,2}|\\[\[\]()])|(\\(?:[A-Za-z@]+\*?|[^\r\n]))|([{}])"#
+        pattern: #"(%[^\r\n]*)|(\\(?:[A-Za-z@]+\*?|[^\r\n\[\]()]))|(\${1,2}|\\[\[\]()])|([{}])"#
+    )
+    private static let bibTokens = try! NSRegularExpression(
+        pattern: #"(?im)(^\h*(?:%|@comment\b)[^\r\n]*)|^\h*(@[a-z]+)(?:\h*[{(]\h*([^\s,={}()]+)(?=\h*,))?|(?:^|(?<=,))\h*([a-z][a-z0-9_-]*)(?=\h*=)"#
     )
 }
 
@@ -448,7 +522,7 @@ private final class LaTeXTextView: NSTextView {
     private static let closingDelimiters = ["{": "}", "[": "]", "(": ")"]
     var onUnmark: (() -> Void)?
     var referenceCandidates: ((ProjectReferenceKind, String) async -> [LaTeXCompletion.Candidate])?
-    var onLabelDefinition: ((String) -> Void)?
+    var onSourceLink: ((SourceLink) -> Void)?
     var onImageDrop: (([URL], Int) -> Bool)?
     var lineStarts = SourceLineStarts("") {
         didSet { redrawCurrentLine() }
@@ -575,9 +649,9 @@ private final class LaTeXTextView: NSTextView {
 
     override func mouseDown(with event: NSEvent) {
         let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
-        if modifiers == .command, let onLabelDefinition, let label = labelReference(for: event) {
+        if modifiers == .command, let onSourceLink, let link = sourceLink(for: event) {
             dismissCompletion()
-            onLabelDefinition(label)
+            onSourceLink(link)
             return
         }
         super.mouseDown(with: event)
@@ -585,33 +659,30 @@ private final class LaTeXTextView: NSTextView {
 
     override func menu(for event: NSEvent) -> NSMenu? {
         let nativeMenu = super.menu(for: event)
-        guard onLabelDefinition != nil, let label = labelReference(for: event) else { return nativeMenu }
+        guard onSourceLink != nil, let link = sourceLink(for: event) else { return nativeMenu }
         let menu = nativeMenu?.copy() as? NSMenu ?? NSMenu()
-        let item = NSMenuItem(title: "Go to Label Definition", action: #selector(goToLabelDefinition(_:)), keyEquivalent: "")
+        let item = NSMenuItem(title: link.menuTitle, action: #selector(openSourceLink(_:)), keyEquivalent: "")
         item.target = self
-        item.representedObject = label
+        item.representedObject = link
         if !menu.items.isEmpty { menu.insertItem(.separator(), at: 0) }
         menu.insertItem(item, at: 0)
         return menu
     }
 
-    @objc private func goToLabelDefinition(_ item: NSMenuItem) {
-        if let label = item.representedObject as? String { onLabelDefinition?(label) }
+    @objc private func openSourceLink(_ item: NSMenuItem) {
+        if let link = item.representedObject as? SourceLink { onSourceLink?(link) }
     }
 
-    private func labelReference(for event: NSEvent) -> String? {
-        guard usesLaTeXSyntax, let layout = layoutManager, let container = textContainer else { return nil }
+    private func sourceLink(for event: NSEvent) -> SourceLink? {
+        guard usesLaTeXSyntax, !hasMarkedText(), let layout = layoutManager, let container = textContainer else { return nil }
         let point = convert(event.locationInWindow, from: nil)
         let source = string as NSString
         let index = characterIndexForInsertion(at: point)
-        guard let reference = LaTeXCompletion.referenceMatch(in: source, at: index), reference.kind == .label,
-              reference.range.length > 0 else { return nil }
-        let label = source.substring(with: reference.range)
-        guard label.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else { return nil }
-        let glyphs = layout.glyphRange(forCharacterRange: reference.range, actualCharacterRange: nil)
+        guard index != NSNotFound, let link = SourceLink.at(index, in: source) else { return nil }
+        let glyphs = layout.glyphRange(forCharacterRange: link.range, actualCharacterRange: nil)
         let rect = layout.boundingRect(forGlyphRange: glyphs, in: container).offsetBy(dx: textContainerOrigin.x,
                                                                                    dy: textContainerOrigin.y)
-        return rect.contains(point) ? label : nil
+        return rect.contains(point) ? link : nil
     }
 
     override func insertText(_ insertString: Any, replacementRange: NSRange) {
