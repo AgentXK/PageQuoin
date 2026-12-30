@@ -89,19 +89,24 @@ final class PDFPageNavigator: NSView, NSTextFieldDelegate {
     }
 
     private var preferredWidth: CGFloat {
-        4 * 22 + labelWidth(pageLabel.stringValue) + pageFieldWidth + labelWidth("of \(countLabel)") + 20
+        4 * 20 + labelWidth(pageLabel.stringValue) + pageFieldWidth + labelWidth("of \(countLabel)") + 16
+    }
+
+    var compactWidth: CGFloat {
+        2 * 17 + pageFieldWidth + labelWidth("/ \(countLabel)") + 6
     }
 
     override func layout() {
         super.layout()
         let showsWords = bounds.width >= preferredWidth
-        let buttonWidth: CGFloat = showsWords ? 22 : 16
-        let gap: CGFloat = showsWords ? 5 : 2
+        let buttonWidth: CGFloat = showsWords ? 20 : 17
+        let gap: CGFloat = showsWords ? 4 : 2
         let prefixWidth = showsWords ? labelWidth(pageLabel.stringValue) : 0
         let suffix = showsWords ? "of \(countLabel)" : "/ \(countLabel)"
         let suffixWidth = labelWidth(suffix)
         let fieldWidth = pageFieldWidth
-        let numberWidth = prefixWidth + fieldWidth + suffixWidth + (showsWords ? 2 : 1) * gap
+        let showsTotal = bounds.width >= fieldWidth + gap + suffixWidth
+        let numberWidth = prefixWidth + fieldWidth + (showsTotal ? gap + suffixWidth : 0) + (showsWords ? gap : 0)
         let stepWidth = min(buttonWidth, floor((bounds.width - numberWidth) / 2) - gap)
         let widthWithStepButtons = numberWidth + 2 * (stepWidth + gap)
         let widthWithBoundsButtons = numberWidth + 4 * buttonWidth + 2 * gap
@@ -118,7 +123,9 @@ final class PDFPageNavigator: NSView, NSTextFieldDelegate {
         previous.isHidden = !showsStepButtons
         next.isHidden = !showsStepButtons
         pageLabel.isHidden = !showsWords
+        totalLabel.isHidden = !showsTotal
         totalLabel.stringValue = suffix
+        pageField.toolTip = "Enter a page number (1–\(countLabel))"
         if showsBoundsButtons { place(first, width: buttonWidth) }
         if showsStepButtons {
             place(previous, width: stepWidth)
@@ -129,8 +136,10 @@ final class PDFPageNavigator: NSView, NSTextFieldDelegate {
             x += gap
         }
         place(pageField, width: fieldWidth)
-        x += gap
-        place(totalLabel, width: suffixWidth, height: 16)
+        if showsTotal {
+            x += gap
+            place(totalLabel, width: suffixWidth, height: 16)
+        }
         if showsStepButtons {
             x += gap
             place(next, width: stepWidth)

@@ -32,8 +32,8 @@ final class FileTabStrip: NSView {
 
         stack.orientation = .horizontal
         stack.alignment = .centerY
-        stack.spacing = 4
-        stack.edgeInsets = NSEdgeInsets(top: 4, left: 8, bottom: 4, right: 8)
+        stack.spacing = 3
+        stack.edgeInsets = NSEdgeInsets(top: 4, left: 7, bottom: 4, right: 7)
 
         scroll.drawsBackground = false
         scroll.borderType = .noBorder
@@ -95,6 +95,7 @@ final class FileTabStrip: NSView {
         }
         let spacing = stack.spacing * CGFloat(max(0, rows.count - 1))
         let width = rows.reduce(stack.edgeInsets.left + stack.edgeInsets.right + spacing) { $0 + $1.tabWidth }
+        let widthChanged = stack.bounds.width != width
         stack.setFrameSize(NSSize(width: width, height: Self.height - 1))
         stack.layoutSubtreeIfNeeded()
         updateOverflow()
@@ -104,7 +105,7 @@ final class FileTabStrip: NSView {
             clip.scroll(to: NSPoint(x: maximum, y: 0))
             scroll.reflectScrolledClipView(clip)
         }
-        if activeTabChanged || availableTabsChanged { revealSelection() }
+        if activeTabChanged || availableTabsChanged || widthChanged { revealSelection() }
     }
 
     override func layout() {
@@ -170,8 +171,9 @@ final class FileTabStrip: NSView {
 
 private final class FileTabScrollView: NSScrollView {
     override func scrollWheel(with event: NSEvent) {
-        let wheelDelta = event.scrollingDeltaX != 0 ? event.scrollingDeltaX : event.scrollingDeltaY
-        let delta = event.hasPreciseScrollingDeltas ? event.scrollingDeltaX : 16 * wheelDelta
+        let dx = event.scrollingDeltaX, dy = event.scrollingDeltaY
+        let wheelDelta = abs(dx) > abs(dy) ? dx : dy
+        let delta = event.hasPreciseScrollingDeltas ? wheelDelta : 16 * wheelDelta
         guard delta != 0, let documentView, documentView.bounds.width > contentView.bounds.width else {
             super.scrollWheel(with: event)
             return
@@ -186,12 +188,14 @@ private final class FileTabScrollView: NSScrollView {
 @MainActor
 private final class FileTabView: NSView {
     private static let titleFont = NSFont.systemFont(ofSize: 12, weight: .medium)
+    private static let closeIcon = NSImage(systemSymbolName: "xmark", accessibilityDescription: nil)?
+        .withSymbolConfiguration(.init(pointSize: 8.5, weight: .semibold))
     private static let editedIcon = NSImage(systemSymbolName: "circle.fill", accessibilityDescription: nil)?
         .withSymbolConfiguration(.init(pointSize: 6, weight: .regular))
 
     private let titleButton = NSButton()
     private let closeButton = NSButton()
-    private lazy var width = widthAnchor.constraint(equalToConstant: 78)
+    private lazy var width = widthAnchor.constraint(equalToConstant: 68)
     private var tracking: NSTrackingArea?
     private var selected = false
     private var hovered = false
@@ -205,6 +209,7 @@ private final class FileTabView: NSView {
         super.init(frame: .zero)
         titleButton.isBordered = false
         titleButton.imagePosition = .imageLeading
+        titleButton.imageHugsTitle = true
         titleButton.alignment = .left
         titleButton.font = Self.titleFont
         titleButton.cell?.lineBreakMode = .byTruncatingMiddle
@@ -213,12 +218,8 @@ private final class FileTabView: NSView {
         titleButton.action = #selector(selectTab(_:))
 
         closeButton.title = ""
-        closeButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 8.5, weight: .semibold))
         closeButton.imagePosition = .imageOnly
-        closeButton.bezelStyle = .accessoryBarAction
-        closeButton.showsBorderOnlyWhileMouseInside = true
-        closeButton.contentTintColor = AppPalette.mutedText
+        closeButton.bezelStyle = .inline
         closeButton.target = self
         closeButton.action = #selector(closeTab(_:))
 
@@ -232,11 +233,11 @@ private final class FileTabView: NSView {
             titleButton.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
             titleButton.topAnchor.constraint(equalTo: topAnchor),
             titleButton.bottomAnchor.constraint(equalTo: bottomAnchor),
-            titleButton.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -3),
+            titleButton.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor),
             closeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -3),
             closeButton.centerYAnchor.constraint(equalTo: centerYAnchor),
-            closeButton.widthAnchor.constraint(equalToConstant: 20),
-            closeButton.heightAnchor.constraint(equalToConstant: 21)
+            closeButton.widthAnchor.constraint(equalToConstant: 19),
+            closeButton.heightAnchor.constraint(equalToConstant: 19)
         ])
     }
 
@@ -246,19 +247,29 @@ private final class FileTabView: NSView {
         guard self.tab != tab || selected != isSelected else { return }
         self.tab = tab
         selected = isSelected
-        titleButton.title = tab.name
-        let fileIcon = NSImage(systemSymbolName: tab.kind.symbol, accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 11, weight: .regular))
-        titleButton.image = tab.isEdited ? Self.editedIcon : fileIcon
-        titleButton.contentTintColor = isSelected || tab.isEdited ? AppPalette.accent : AppPalette.secondaryText
+        titleButton.attributedTitle = NSAttributedString(string: tab.name, attributes: [
+            .font: Self.titleFont, .foregroundColor: selected ? AppPalette.accent : AppPalette.secondaryText
+        ])
+        let icon = tab.kind.icon(for: tab.name)
+        titleButton.image = NSImage(systemSymbolName: icon.symbol, accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 11, weight: .medium))
+        titleButton.contentTintColor = icon.tint
         titleButton.toolTip = tab.path ?? tab.name
         let details = [tab.name, isSelected ? "Current tab" : nil, tab.isEdited ? "Unsaved changes" : nil].compactMap { $0 }
         titleButton.setAccessibilityLabel(details.joined(separator: ", "))
         closeButton.setAccessibilityLabel("Close \(tab.name)")
-        closeButton.toolTip = closeButton.accessibilityLabel()
-        let labelWidth = (tab.name as NSString).size(withAttributes: [.font: Self.titleFont]).width
-        width.constant = min(158, max(78, ceil(labelWidth) + 51))
+        closeButton.toolTip = "Close \(tab.name)" + (tab.isEdited ? " (Unsaved changes)" : "")
+        width.constant = min(148, max(68, ceil(titleButton.intrinsicContentSize.width) + 30))
+        updateCloseButton()
         needsDisplay = true
+    }
+
+    private func updateCloseButton() {
+        let showDot = tab?.isEdited == true && !hovered
+        closeButton.isBordered = hovered
+        closeButton.image = showDot ? Self.editedIcon : Self.closeIcon
+        let closeTint = selected || hovered ? AppPalette.secondaryText : AppPalette.disabledText
+        closeButton.contentTintColor = showDot ? AppPalette.accent : closeTint
     }
 
     override func updateTrackingAreas() {
@@ -272,22 +283,26 @@ private final class FileTabView: NSView {
 
     override func mouseEntered(with event: NSEvent) {
         hovered = true
+        updateCloseButton()
         needsDisplay = true
     }
 
     override func mouseExited(with event: NSEvent) {
         hovered = false
+        updateCloseButton()
         needsDisplay = true
     }
 
     override func draw(_ dirtyRect: NSRect) {
         guard selected || hovered else { return }
-        let pill = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 6, yRadius: 6)
-        (selected ? AppPalette.accentSurface : AppPalette.hover).setFill()
+        let hairline = 1 / (window?.backingScaleFactor ?? 1)
+        let pill = NSBezierPath(roundedRect: bounds.insetBy(dx: hairline / 2, dy: hairline / 2),
+                                xRadius: 7, yRadius: 7)
+        (selected ? AppPalette.editor : AppPalette.hover).setFill()
         pill.fill()
         if selected {
-            AppPalette.rule.setStroke()
-            pill.lineWidth = 1
+            AppPalette.titleBarRule.setStroke()
+            pill.lineWidth = hairline
             pill.stroke()
         }
     }

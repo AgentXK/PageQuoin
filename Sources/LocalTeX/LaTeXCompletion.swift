@@ -23,6 +23,7 @@ enum LaTeXCompletion {
                                                  "smartcite", "supercite", "fullcite", "notecite"]
     private static let referenceCommands: Set = ["ref", "pageref", "eqref", "autoref", "cref", "cpageref", "nameref",
                                                   "vref", "vpageref"]
+    static let referenceCommandNames = citationCommands.union(referenceCommands).sorted()
     private static let referenceArgument = try! NSRegularExpression(
         pattern: #"\\([A-Za-z]+)\*?\s*(?:\[[^\]\r\n]*\]\s*){0,2}\{([^{}]*)\z"#
     )

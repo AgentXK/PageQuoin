@@ -40,12 +40,14 @@ final class WorkspaceController: NSViewController {
     private let sidebar = WorkspaceSplitViewController(isVertical: false)
     private lazy var sidebarItem = NSSplitViewItem(viewController: FrostedSidebarController(content: sidebar))
     private var lastSidebarWidth: CGFloat?
-    private lazy var projectButton = WorkspaceToolbarButton(title: AppIdentity.displayName, symbol: "folder",
-        showsChevron: true, target: self, action: #selector(showProjectMenu(_:)))
+    private lazy var projectButton = WorkspaceToolbarButton(title: AppIdentity.displayName, symbol: "folder.fill",
+        showsChevron: true, style: .project, target: self, action: #selector(showProjectMenu(_:)))
     private lazy var backButton = WorkspaceToolbarButton(symbol: "chevron.left", target: self, action: #selector(goBack))
     private lazy var forwardButton = WorkspaceToolbarButton(symbol: "chevron.right", target: self, action: #selector(goForward))
     private lazy var searchButton = WorkspaceToolbarButton(title: "Search Project", symbol: "magnifyingglass",
-        restingBackground: true, target: self, action: #selector(showProjectSearch(_:)))
+        style: .search, shortcut: "⇧⌘F", target: self, action: #selector(showProjectSearch(_:)))
+    private lazy var layoutButton = WorkspaceToolbarButton(title: "Layout", symbol: "rectangle.split.2x1",
+        showsChevron: true, target: self, action: #selector(showLayoutMenu(_:)))
     private lazy var logButton = WorkspaceToolbarButton(symbol: "list.bullet.rectangle",
         target: self, action: #selector(toggleLog(_:)))
     private var pdfView = PreviewPDFView()
@@ -53,11 +55,11 @@ final class WorkspaceController: NSViewController {
     private lazy var pdfPageNavigator = PDFPageNavigator(pdfView: pdfView)
     private lazy var pdfSearchBar = PDFSearchBar(pdfView: pdfView)
     private let previewPlaceholder = NSView()
-    private let previewHint = NSTextField(labelWithString: "No compiled PDF yet")
+    private let previewHint = NSTextField(labelWithString: "Open a LaTeX or Typst document")
     private let compileButton = PreviewCompileButton()
-    private let liveButton = NSButton()
+    private lazy var liveButton = WorkspaceToolbarButton(symbol: "bolt", target: self, action: #selector(toggleTeXpresso(_:)))
     private weak var attachedLiveView: TeXpressoView?
-    private lazy var sourceJumpButton = WorkspaceToolbarButton(symbol: "arrow.right", restingBackground: true,
+    private lazy var sourceJumpButton = WorkspaceToolbarButton(symbol: "arrow.right", style: .jump,
         target: self, action: #selector(showSourceInPDF(_:)))
     private var sourceJumpDividerConstraint: NSLayoutConstraint?
     private var splitEditorFraction: CGFloat?
@@ -194,7 +196,7 @@ final class WorkspaceController: NSViewController {
             titleBar.heightAnchor.constraint(equalToConstant: WorkspaceTitleBar.height),
             split.view.topAnchor.constraint(equalTo: titleBar.bottomAnchor),
             split.view.bottomAnchor.constraint(equalTo: statusBar.topAnchor),
-            statusBar.heightAnchor.constraint(equalToConstant: 28),
+            statusBar.heightAnchor.constraint(equalToConstant: 26),
             statusBar.bottomAnchor.constraint(equalTo: root.bottomAnchor)
         ])
 
@@ -260,11 +262,6 @@ final class WorkspaceController: NSViewController {
         let sourcePane = makePane(header: tabStrip, content: makeEditorContent())
         compileButton.target = self
         compileButton.action = #selector(performPreviewBuildAction(_:))
-        liveButton.bezelStyle = .accessoryBarAction
-        liveButton.showsBorderOnlyWhileMouseInside = true
-        liveButton.imagePosition = .imageOnly
-        liveButton.target = self
-        liveButton.action = #selector(toggleTeXpresso(_:))
         liveButton.setAccessibilityIdentifier("ToggleTeXpresso")
         let previewHeader = PDFPreviewHeader(compileButton: compileButton, liveButton: liveButton, navigator: pdfPageNavigator,
                                             trailingControls: makePreviewControls(), zoomLabel: zoomLabel)
@@ -327,6 +324,11 @@ final class WorkspaceController: NSViewController {
         }
 
         workspaceLayout = layout
+        switch layout {
+        case .split: layoutButton.setSymbol("rectangle.split.2x1")
+        case .editorOnly: layoutButton.setSymbol("rectangle.lefthalf.filled")
+        case .pdfOnly: layoutButton.setSymbol("rectangle.righthalf.filled")
+        }
         sourceJumpDividerConstraint?.isActive = false
         switch layout {
         case .split:
@@ -383,22 +385,37 @@ final class WorkspaceController: NSViewController {
         let controller = NSViewController()
         let surface = WorkspaceSurface(AppPalette.editor)
         controller.view = surface
+        let icon = NSImageView(image: NSImage(named: "AppIcon") ?? NSApp.applicationIconImage)
+        icon.imageScaling = .scaleProportionallyUpOrDown
+        icon.setAccessibilityElement(false)
+        NSLayoutConstraint.activate([
+            icon.widthAnchor.constraint(equalToConstant: 60),
+            icon.heightAnchor.constraint(equalToConstant: 60)
+        ])
         let hint = NSTextField(labelWithString: "No file open")
         hint.textColor = AppPalette.secondaryText
+        hint.font = .systemFont(ofSize: 14, weight: .semibold)
         let open = WorkspaceToolbarButton(title: canSearchProject ? "Quick Open…" : "Open File…",
-                                          symbol: canSearchProject ? "doc.text.magnifyingglass" : "folder", restingBackground: true,
+                                          symbol: canSearchProject ? "doc.text.magnifyingglass" : "folder",
+                                          style: .command, shortcut: canSearchProject ? "⌘P" : "⌘O",
                                           target: self, action: #selector(openFileFromEmptyEditor(_:)))
         open.toolTip = canSearchProject ? "Quick Open (⌘P)" : "Open File (⌘O)"
-        let actions = NSStackView(views: [hint, open])
+        let newFile = WorkspaceToolbarButton(title: "New Document", symbol: "square.and.pencil",
+                                              style: .command, shortcut: "⌘N", target: self,
+                                              action: #selector(newFileFromEmptyEditor(_:)))
+        let actions = NSStackView(views: [icon, hint, open, newFile])
         if canNavigate(.reopen) {
             let reopen = WorkspaceToolbarButton(title: "Reopen Closed File", symbol: "arrow.uturn.backward",
+                                                style: .command, shortcut: "⇧⌘T",
                                                 target: self, action: #selector(reopenClosedFile))
             reopen.toolTip = "Reopen Closed File (⇧⌘T)"
             actions.addArrangedSubview(reopen)
         }
         actions.orientation = .vertical
         actions.alignment = .centerX
-        actions.spacing = 10
+        actions.spacing = 2
+        actions.setCustomSpacing(7, after: icon)
+        actions.setCustomSpacing(13, after: hint)
         actions.translatesAutoresizingMaskIntoConstraints = false
         surface.addSubview(actions)
         NSLayoutConstraint.activate([
@@ -406,6 +423,10 @@ final class WorkspaceController: NSViewController {
             actions.centerYAnchor.constraint(equalTo: surface.centerYAnchor)
         ])
         return controller
+    }
+
+    @objc private func newFileFromEmptyEditor(_ sender: Any?) {
+        (NSApp.delegate as? AppDelegate)?.newFile(sender)
     }
 
     @objc private func openFileFromEmptyEditor(_ sender: Any?) {
@@ -1288,8 +1309,15 @@ final class WorkspaceController: NSViewController {
         live?.view.isHidden = !showing
         pdfView.isHidden = showing || pdfView.document == nil
         previewPlaceholder.isHidden = showing || pdfView.document != nil
-        previewHint.stringValue = live == nil ? "No compiled PDF yet"
-            : live?.warning == nil ? "Starting TeXpresso…" : "Waiting for valid LaTeX"
+        if let live {
+            previewHint.stringValue = live.warning == nil ? "Starting TeXpresso…" : "Waiting for valid LaTeX"
+        } else if buildSession?.phase == .building {
+            previewHint.stringValue = usesTypstCompiler ? "Starting preview…" : "Compiling…"
+        } else if buildSession?.phase == .failed {
+            previewHint.stringValue = "Check the build log with ⌘L"
+        } else {
+            previewHint.stringValue = hasBuildTarget ? "Press ⌘R to compile" : "Open a LaTeX or Typst document"
+        }
         pdfPageNavigator.showLive(visibleLive)
         updatePreviewControls()
         if let buildSession { updateStatus(buildSession) }
@@ -1534,8 +1562,8 @@ final class WorkspaceController: NSViewController {
             button.target = self
             button.action = action
             button.toolTip = label
-            button.widthAnchor.constraint(equalToConstant: 24).isActive = true
-            button.heightAnchor.constraint(equalToConstant: 22).isActive = true
+            button.widthAnchor.constraint(equalToConstant: button == fitButton || button == pdfAppearanceButton ? 24 : 22).isActive = true
+            button.heightAnchor.constraint(equalToConstant: 24).isActive = true
         }
         pdfAppearanceButton.setAccessibilityIdentifier("TogglePDFAppearance")
         zoomLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
@@ -1543,13 +1571,13 @@ final class WorkspaceController: NSViewController {
         zoomLabel.alignment = .center
         zoomLabel.setAccessibilityLabel("PDF Zoom")
         zoomLabel.toolTip = "Hold Control and scroll to zoom"
-        zoomLabel.widthAnchor.constraint(equalToConstant: 41).isActive = true
+        zoomLabel.widthAnchor.constraint(equalToConstant: 39).isActive = true
         let steppers = NSStackView(views: [zoomOutButton, zoomLabel, zoomInButton])
         steppers.alignment = .centerY
         steppers.spacing = 0
         steppers.detachesHiddenViews = true
         steppers.translatesAutoresizingMaskIntoConstraints = false
-        let tray = WorkspaceSurface(AppPalette.control, radius: 7)
+        let tray = WorkspaceSurface(AppPalette.raised, radius: 7)
         tray.addSubview(steppers)
         NSLayoutConstraint.activate([
             steppers.leadingAnchor.constraint(equalTo: tray.leadingAnchor, constant: 2),
@@ -1559,7 +1587,7 @@ final class WorkspaceController: NSViewController {
         ])
         let controls = NSStackView(views: [tray, fitButton, pdfAppearanceButton])
         controls.alignment = .centerY
-        controls.spacing = 4
+        controls.spacing = 3
         return controls
     }
 
@@ -1624,23 +1652,17 @@ final class WorkspaceController: NSViewController {
         insertPreview(pdfView, in: container)
         insertPreview(previewPlaceholder, in: container)
 
-        let emblem = WorkspaceSurface(AppPalette.accentSurface, radius: 16)
         let artwork = NSImageView()
-        artwork.image = NSImage(systemSymbolName: "doc.text", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 25, weight: .regular))
-        artwork.contentTintColor = AppPalette.accent
-        artwork.translatesAutoresizingMaskIntoConstraints = false
-        emblem.addSubview(artwork)
-        NSLayoutConstraint.activate([
-            emblem.widthAnchor.constraint(equalToConstant: 58),
-            emblem.heightAnchor.constraint(equalToConstant: 58),
-            artwork.centerXAnchor.constraint(equalTo: emblem.centerXAnchor),
-            artwork.centerYAnchor.constraint(equalTo: emblem.centerYAnchor)
-        ])
-        let hint = previewHint
-        hint.textColor = AppPalette.secondaryText
-        hint.font = .systemFont(ofSize: 13)
-        let emptyState = NSStackView(views: [emblem, hint])
+        artwork.image = NSImage(systemSymbolName: "doc.richtext", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 42, weight: .light))
+        artwork.contentTintColor = AppPalette.folderTint
+        let title = NSTextField(labelWithString: "PDF Preview")
+        title.font = .systemFont(ofSize: 15, weight: .semibold)
+        title.textColor = AppPalette.text
+        previewHint.textColor = AppPalette.secondaryText
+        previewHint.font = .systemFont(ofSize: 12)
+        let emptyState = NSStackView(views: [artwork, title, previewHint])
+        emptyState.setCustomSpacing(5, after: title)
         emptyState.orientation = .vertical
         emptyState.alignment = .centerX
         emptyState.spacing = 13
@@ -1757,6 +1779,7 @@ final class WorkspaceController: NSViewController {
         if !visible && (view.window?.firstResponder === logView || buildProblems.hasFocus) {
             focusEditor()
         }
+        logButton.isActive = visible
         logPanel.isHidden = !visible
         logHeight?.constant = visible ? 184 : 0
         logHeaderHeight?.constant = visible ? 32 : 0
@@ -1775,7 +1798,7 @@ final class WorkspaceController: NSViewController {
     }
 
     private func makeStatusBar() -> NSView {
-        let statusBar = WorkspaceSurface(AppPalette.chrome)
+        let statusBar = WorkspaceSurface(AppPalette.statusBar)
         let line = WorkspaceSurface(AppPalette.rule)
         statusLabel.lineBreakMode = .byTruncatingTail
         statusLabel.font = .systemFont(ofSize: 11)
@@ -1838,8 +1861,6 @@ final class WorkspaceController: NSViewController {
         projectButton.setAccessibilityIdentifier("ProjectMenu")
         searchButton.toolTip = "Search Project (⇧⌘F)"
         searchButton.setAccessibilityIdentifier("ProjectSearch")
-        let layoutButton = WorkspaceToolbarButton(title: "Layout", symbol: "rectangle.split.2x1",
-            showsChevron: true, target: self, action: #selector(showLayoutMenu(_:)))
         layoutButton.toolTip = "Layout Options"
         layoutButton.setAccessibilityIdentifier("WorkspaceLayout")
         layoutButton.setAccessibilityLabel("Layout Options")
@@ -1944,9 +1965,10 @@ final class WorkspaceController: NSViewController {
         compileButton.update(phase: buildSession?.phase, targetName: buildSession?.target?.lastPathComponent,
                              livePreview: usesTypstCompiler ? isAutoCompiling : nil)
         liveButton.isHidden = !canUseTeXpresso
-        liveButton.image = NSImage(systemSymbolName: isTeXpressoEnabled ? "bolt.fill" : "bolt",
-                                   accessibilityDescription: nil)?.withSymbolConfiguration(.init(pointSize: 12, weight: .medium))
-        liveButton.contentTintColor = isTeXpressoEnabled ? AppPalette.accent : AppPalette.secondaryText
+        if liveButton.isActive != isTeXpressoEnabled {
+            liveButton.isActive = isTeXpressoEnabled
+            liveButton.setSymbol(isTeXpressoEnabled ? "bolt.fill" : "bolt")
+        }
         liveButton.toolTip = isTeXpressoEnabled ? "Pause TeXpresso and show compiled PDF" : "Start TeXpresso Live Preview"
         liveButton.setAccessibilityLabel(liveButton.toolTip)
         compileButton.superview?.needsLayout = true
@@ -1995,21 +2017,20 @@ private final class PDFPreviewHeader: WorkspaceSurface {
         super.layout()
         let navigationSize = navigator.intrinsicContentSize
         let navigationWidth = navigator.isHidden ? 0 : navigationSize.width
-        let regularEdge: CGFloat = 10
-        let regularGap: CGFloat = 6
-        let liveWidth: CGFloat = liveButton.isHidden ? 0 : 26
-        let regularWidth = PreviewCompileButton.regularWidth + liveWidth + navigationWidth + controlsSize.width
-            + 2 * (regularEdge + regularGap)
-        let compact = bounds.width < regularWidth
-        compileButton.isCompact = bounds.width < regularWidth - zoomLabelWidth - 12
-        zoomLabel.isHidden = compact
-        let edge = compact ? 6 : regularEdge
-        let gap = compact ? 4 : regularGap
+        // Reserve the page field and adjacent arrows before shortening the other controls.
+        let liveWidth: CGFloat = liveButton.isHidden ? 0 : 30
+        let compactNavigation = navigator.isHidden ? 0 : navigator.compactWidth
+        let roomy = bounds.width >= PreviewCompileButton.regularWidth + liveWidth + navigationWidth + controlsSize.width + 36
+        let edge: CGFloat = roomy ? 10 : 6
+        let gap: CGFloat = roomy ? 8 : 4
+        let available = bounds.width - liveWidth - controlsSize.width - 2 * (edge + gap)
+        compileButton.isCompact = available < PreviewCompileButton.regularWidth + compactNavigation
+        zoomLabel.isHidden = available < compileButton.intrinsicContentSize.width + compactNavigation
         let compileSize = compileButton.intrinsicContentSize
         compileButton.frame = NSRect(x: bounds.minX + edge, y: floor(bounds.midY - compileSize.height / 2),
                                      width: compileSize.width, height: compileSize.height)
-        liveButton.frame = NSRect(x: compileButton.frame.maxX + 2, y: floor(bounds.midY - 11), width: 24, height: 22)
-        let controlsWidth = compact ? controlsSize.width - zoomLabelWidth : controlsSize.width
+        liveButton.frame = NSRect(x: compileButton.frame.maxX + 4, y: floor(bounds.midY - 13), width: 26, height: 26)
+        let controlsWidth = zoomLabel.isHidden ? controlsSize.width - zoomLabelWidth : controlsSize.width
         trailingControls.frame = NSRect(x: bounds.maxX - edge - controlsWidth, y: floor(bounds.midY - controlsSize.height / 2),
                                          width: controlsWidth, height: controlsSize.height)
         let left = compileButton.frame.maxX + liveWidth + gap
@@ -2024,13 +2045,16 @@ private final class PDFPreviewHeader: WorkspaceSurface {
 }
 
 private final class PreviewCompileButton: NSButton {
-    static let regularWidth: CGFloat = 104
+    static let regularWidth: CGFloat = 110
     private static let play = NSImage(systemSymbolName: "play.fill", accessibilityDescription: nil)?
         .withSymbolConfiguration(.init(pointSize: 10, weight: .semibold))
     private static let stop = NSImage(systemSymbolName: "stop.fill", accessibilityDescription: nil)?
         .withSymbolConfiguration(.init(pointSize: 10, weight: .semibold))
     private static let pause = NSImage(systemSymbolName: "pause.fill", accessibilityDescription: nil)?
         .withSymbolConfiguration(.init(pointSize: 10, weight: .semibold))
+    private var hovered = false {
+        didSet { if oldValue != hovered { needsDisplay = true } }
+    }
     private var showsPause = false
     private var showsStop = false
     var isCompact = false {
@@ -2043,13 +2067,18 @@ private final class PreviewCompileButton: NSButton {
         super.init(frame: frame)
         isBordered = false
         font = .systemFont(ofSize: 12, weight: .semibold)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                                       owner: self, userInfo: nil))
         setAccessibilityIdentifier("CompilePDF")
         update(phase: nil, targetName: nil)
     }
 
     required init?(coder: NSCoder) { nil }
 
-    override var intrinsicContentSize: NSSize { NSSize(width: isCompact ? 28 : Self.regularWidth, height: 27) }
+    override func mouseEntered(with event: NSEvent) { hovered = true }
+    override func mouseExited(with event: NSEvent) { hovered = false }
+
+    override var intrinsicContentSize: NSSize { NSSize(width: isCompact ? 28 : Self.regularWidth, height: 28) }
 
     func update(phase: ProjectBuildSession.Phase?, targetName: String?, livePreview: Bool? = nil) {
         isEnabled = phase != nil && phase != .stopping
@@ -2077,14 +2106,23 @@ private final class PreviewCompileButton: NSButton {
     }
 
     private var buttonPath: NSBezierPath {
-        NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 1.5), xRadius: 7, yRadius: 7)
+        NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 1), xRadius: 8, yRadius: 8)
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let color = !isEnabled || showsStop ? (isHighlighted ? AppPalette.hover : AppPalette.control)
-            : isHighlighted ? AppPalette.actionPressed : AppPalette.action
-        color.setFill()
-        buttonPath.fill()
+        let shape = buttonPath
+        if !isEnabled || showsStop {
+            (isHighlighted ? AppPalette.hover : AppPalette.control).setFill()
+            shape.fill()
+        } else {
+            let color = isHighlighted ? AppPalette.actionPressed : hovered ? AppPalette.actionHover : AppPalette.action
+            color.setFill()
+            shape.fill()
+            // A subtle inner edge keeps the primary action clear against the strip.
+            AppPalette.actionPressed.withAlphaComponent(0.35).setStroke()
+            shape.lineWidth = 1 / (window?.backingScaleFactor ?? 1)
+            shape.stroke()
+        }
 
         let tint = !isEnabled ? AppPalette.disabledText : showsStop ? AppPalette.error : AppPalette.actionText
         let attributes: [NSAttributedString.Key: Any] = [
@@ -2093,11 +2131,11 @@ private final class PreviewCompileButton: NSButton {
         let label = (isCompact ? "" : title) as NSString
         let size = label.size(withAttributes: attributes)
         let symbol = showsPause ? Self.pause : (showsStop ? Self.stop : Self.play)
-        let iconWidth: CGFloat = symbol == nil ? 0 : 11
+        let iconWidth: CGFloat = symbol == nil ? 0 : 10
         let gap: CGFloat = iconWidth > 0 && !isCompact ? 6 : 0
         let start = bounds.midX - (iconWidth + gap + size.width) / 2
         let image = symbol?.withSymbolConfiguration(.init(paletteColors: [tint]))
-        image?.draw(in: NSRect(x: start, y: bounds.midY - 5.5, width: iconWidth, height: 11))
+        image?.draw(in: NSRect(x: start, y: bounds.midY - 5, width: iconWidth, height: 10))
         label.draw(at: NSPoint(x: start + iconWidth + gap, y: bounds.midY - size.height / 2),
                    withAttributes: attributes)
     }

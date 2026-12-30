@@ -21,7 +21,7 @@ final class TeXpressoView: NSScrollView {
     }
 
     private let canvas = Canvas()
-    private let gap: CGFloat = 10
+    private let gap: CGFloat = 14
     private var paper: [Int: CGRect] = [:]
     private var frames: [CGRect] = []
     private var images: [Int: NSImage] = [:]
@@ -124,7 +124,8 @@ final class TeXpressoView: NSScrollView {
         if fitting { scale = max(0.05, (viewport.width - 2 * gap) / widest) }
         else if let zoom { scale = min(5, max(0.1, zoom)) }
 
-        let width = max(viewport.width, widest * scale + 2 * gap)
+        // A fractional rounding error here can add a horizontal scrollbar in Fit mode.
+        let width = fitting && scale > 0.05 ? viewport.width : max(viewport.width, widest * scale + 2 * gap)
         var y = gap
         frames = (0..<pageSlots).map { index in
             let size = paper[index]?.size ?? estimate
@@ -141,7 +142,8 @@ final class TeXpressoView: NSScrollView {
             let after = frames[page]
             let x = after.minX + (point.x - before.minX) * after.width / before.width
             let y = after.minY + (point.y - before.minY) * after.height / before.height
-            scroll(to: viewport.offsetBy(dx: x - point.x, dy: y - point.y))
+            let keepTop = fitting && viewport.minY == 0 && anchor == nil
+            scroll(to: viewport.offsetBy(dx: x - point.x, dy: keepTop ? 0 : y - point.y))
         }
         resizing = false
         if abs(previousScale - scale) > 0.0001 { onScaleChange?(scale) }
@@ -260,8 +262,17 @@ final class TeXpressoView: NSScrollView {
         guard !frames.isEmpty else { return }
         for page in pageIndex(at: region.minY)...pageIndex(at: region.maxY) {
             let frame = frames[page]
+            NSGraphicsContext.saveGraphicsState()
+            if !darkMode {
+                let shadow = NSShadow()
+                shadow.shadowColor = NSColor.black.withAlphaComponent(0.14)
+                shadow.shadowOffset = NSSize(width: 0, height: -1)
+                shadow.shadowBlurRadius = 4
+                shadow.set()
+            }
             NSColor.white.setFill()
             frame.fill()
+            NSGraphicsContext.restoreGraphicsState()
             images[page]?.draw(in: frame, from: .zero, operation: .sourceOver,
                                fraction: 1, respectFlipped: true, hints: nil)
             guard let marker, marker.page == page else { continue }

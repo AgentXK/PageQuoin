@@ -59,7 +59,7 @@ final class TexOutlineController: NSViewController, NSOutlineViewDataSource, NSO
     override func loadView() {
         let panel = NSView()
         view = panel
-        let heading = SidebarAppearance.heading("Outline")
+        let header = SidebarAppearance.header("Outline")
 
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("Heading"))
         column.resizingMask = .autoresizingMask
@@ -77,16 +77,17 @@ final class TexOutlineController: NSViewController, NSOutlineViewDataSource, NSO
         outline.setAccessibilityLabel("Project outline")
 
         emptyLabel.font = .systemFont(ofSize: 12)
-        emptyLabel.textColor = AppPalette.secondaryText
+        emptyLabel.textColor = AppPalette.mutedText
         emptyLabel.alignment = .center
-        for child in [heading, scroll, emptyLabel] {
+        for child in [header, scroll, emptyLabel] {
             child.translatesAutoresizingMaskIntoConstraints = false
             panel.addSubview(child)
         }
         NSLayoutConstraint.activate([
-            heading.leadingAnchor.constraint(equalTo: panel.leadingAnchor, constant: SidebarAppearance.titleInset),
-            heading.centerYAnchor.constraint(equalTo: panel.topAnchor, constant: SidebarAppearance.headerHeight / 2),
-            scroll.topAnchor.constraint(equalTo: panel.topAnchor, constant: SidebarAppearance.headerHeight),
+            header.leadingAnchor.constraint(equalTo: panel.leadingAnchor),
+            header.trailingAnchor.constraint(equalTo: panel.trailingAnchor),
+            header.topAnchor.constraint(equalTo: panel.topAnchor),
+            scroll.topAnchor.constraint(equalTo: header.bottomAnchor),
             scroll.leadingAnchor.constraint(equalTo: panel.leadingAnchor, constant: SidebarAppearance.listInset),
             scroll.trailingAnchor.constraint(equalTo: panel.trailingAnchor, constant: -SidebarAppearance.listInset),
             scroll.bottomAnchor.constraint(equalTo: panel.bottomAnchor),
@@ -269,7 +270,7 @@ final class TexOutlineController: NSViewController, NSOutlineViewDataSource, NSO
     }
 
     func outlineView(_ outlineView: NSOutlineView, rowViewForItem item: Any) -> NSTableRowView? {
-        PaletteSelectionRow.reusable(in: outlineView)
+        PaletteSelectionRow.reusable(in: outlineView, sidebar: true)
     }
 
     func outlineViewItemWillCollapse(_ notification: Notification) {
@@ -305,7 +306,6 @@ final class TexOutlineController: NSViewController, NSOutlineViewDataSource, NSO
             cell = SidebarTextCell()
             cell.identifier = identifier
             let label = NSTextField(labelWithString: "")
-            label.textColor = AppPalette.text
             label.lineBreakMode = .byTruncatingTail
             label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             label.translatesAutoresizingMaskIntoConstraints = false
@@ -313,12 +313,14 @@ final class TexOutlineController: NSViewController, NSOutlineViewDataSource, NSO
             cell.textField = label
             NSLayoutConstraint.activate([
                 label.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 2),
-                label.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -5),
+                label.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -6),
                 label.centerYAnchor.constraint(equalTo: cell.centerYAnchor)
             ])
         }
         cell.textField?.stringValue = item.heading.title
-        cell.textField?.font = .systemFont(ofSize: 13, weight: outlineView.level(forItem: item) == 0 ? .medium : .regular)
+        let root = item.parent == nil
+        cell.textField?.font = .systemFont(ofSize: 13, weight: root ? .medium : .regular)
+        cell.textField?.textColor = root ? AppPalette.text : AppPalette.secondaryText
         cell.textField?.toolTip = item.heading.file.map { "\(item.heading.title)\n\($0.lastPathComponent)" }
         cell.needsLayout = true
         return cell

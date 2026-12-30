@@ -11,18 +11,22 @@ final class WorkspaceTitleBar: NSView {
 
     init(sidebar: NSButton, back: NSButton, forward: NSButton, project: NSButton,
          search: NSButton, layout: NSButton, log: NSButton) {
-        left = NSStackView(views: [sidebar, back, forward, project])
+        let divider = WorkspaceSurface(AppPalette.titleBarRule)
+        divider.widthAnchor.constraint(equalToConstant: 1).isActive = true
+        divider.heightAnchor.constraint(equalToConstant: 14).isActive = true
+        left = NSStackView(views: [sidebar, back, forward, divider, project])
         super.init(frame: .zero)
         setAccessibilityIdentifier("WorkspaceTitleBar")
 
         let right = NSStackView(views: [search, layout, log])
         left.spacing = 4
         left.setCustomSpacing(0, after: back)
+        left.setCustomSpacing(7, after: forward)
         project.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         for button in [sidebar, back, forward, search, layout, log] {
             button.setContentCompressionResistancePriority(.required, for: .horizontal)
         }
-        right.spacing = 8
+        right.spacing = 9
         for stack in [left, right] {
             stack.alignment = .centerY
             stack.translatesAutoresizingMaskIntoConstraints = false
@@ -94,7 +98,8 @@ final class WorkspaceTitleBar: NSView {
 @MainActor
 final class WorkspaceToolbarButton: NSButton {
     private static let horizontalInset: CGFloat = 11
-    private static let symbolGap: CGFloat = 9
+    private static let symbolGap: CGFloat = 7
+    private static let shortcutFont = NSFont.systemFont(ofSize: 10.5, weight: .medium)
     private static let chevron = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)?
         .withSymbolConfiguration(.init(pointSize: 8, weight: .semibold))
     private static let paragraph: NSParagraphStyle = {
@@ -103,28 +108,46 @@ final class WorkspaceToolbarButton: NSButton {
         return style
     }()
 
-    private let symbol: NSImage?
+    enum Style { case plain, project, search, jump, command }
+
+    private let style: Style
+    private let shortcut: String?
+    private let shortcutWidth: CGFloat
+    private var symbol: NSImage?
+    var isActive = false {
+        didSet { if oldValue != isActive { needsDisplay = true } }
+    }
     private let textFont: NSFont
     private let showsChevron: Bool
-    private let restingBackground: Bool
     private var hoverTracking: NSTrackingArea?
     private var isHovered = false {
         didSet { needsDisplay = true }
     }
 
-    init(title: String = "", symbol: String, showsChevron: Bool = false, restingBackground: Bool = false,
-         target: AnyObject, action: Selector) {
-        self.symbol = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 13, weight: .medium))
+    init(title: String = "", symbol: String, showsChevron: Bool = false,
+         style: Style = .plain, shortcut: String? = nil, target: AnyObject, action: Selector) {
+        self.style = style
+        self.shortcut = shortcut
+        shortcutWidth = shortcut.map {
+            ceil(($0 as NSString).size(withAttributes: [.font: Self.shortcutFont]).width)
+        } ?? 0
         self.showsChevron = showsChevron
-        self.restingBackground = restingBackground
-        textFont = .systemFont(ofSize: showsChevron ? 13 : 12, weight: showsChevron ? .semibold : .medium)
+        textFont = style == .project ? .systemFont(ofSize: 13, weight: .semibold)
+            : .systemFont(ofSize: 12, weight: .medium)
         super.init(frame: .zero)
+        setSymbol(symbol)
         self.title = title
         self.target = target
         self.action = action
         isBordered = false
         focusRingType = .exterior
+    }
+
+    func setSymbol(_ name: String) {
+        symbol = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: style == .search ? 12 : 13, weight: .medium))
+        invalidateIntrinsicContentSize()
+        needsDisplay = true
     }
 
     required init?(coder: NSCoder) { nil }
@@ -138,11 +161,14 @@ final class WorkspaceToolbarButton: NSButton {
     }
 
     override var intrinsicContentSize: NSSize {
-        guard !title.isEmpty else { return NSSize(width: 28, height: 25) }
+        if style == .command { return NSSize(width: 224, height: 32) }
+        if style == .jump { return NSSize(width: 25, height: 25) }
+        guard !title.isEmpty else { return NSSize(width: 28, height: 26) }
         let titleWidth = ceil((title as NSString).size(withAttributes: [.font: textFont]).width)
         let leadingWidth = (symbol?.size.width ?? 0) + Self.symbolGap
-        let trailingWidth = showsChevron ? (Self.chevron?.size.width ?? 0) + Self.symbolGap : 0
-        return NSSize(width: min(titleWidth + leadingWidth + trailingWidth + 2 * Self.horizontalInset + 2, 250), height: 25)
+        let trailingWidth = showsChevron ? (Self.chevron?.size.width ?? 0) + Self.symbolGap
+            : shortcutWidth > 0 ? shortcutWidth + 20 : 0
+        return NSSize(width: min(titleWidth + leadingWidth + trailingWidth + 2 * Self.horizontalInset + 2, 250), height: 26)
     }
 
     override func updateTrackingAreas() {
@@ -159,37 +185,57 @@ final class WorkspaceToolbarButton: NSButton {
     override var mouseDownCanMoveWindow: Bool { false }
 
     private var buttonShape: NSBezierPath {
-        NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 6, yRadius: 6)
+        let inset = bounds.insetBy(dx: 1, dy: 1)
+        if style == .jump { return NSBezierPath(ovalIn: inset) }
+        return NSBezierPath(roundedRect: inset, xRadius: 7, yRadius: 7)
     }
 
     override var focusRingMaskBounds: NSRect { bounds }
     override func drawFocusRingMask() { buttonShape.fill() }
 
     override func draw(_ dirtyRect: NSRect) {
-        let active = isEnabled && (isHighlighted || isHovered)
-        if restingBackground || active {
-            let fill = active ? (isHighlighted ? AppPalette.inactiveSelection : AppPalette.hover) : AppPalette.control
+        let hovered = isEnabled && isHovered
+        let pressed = isEnabled && isHighlighted
+        let outlined = style == .search || style == .jump
+        if outlined || hovered || pressed || isActive {
+            let resting = style == .jump ? AppPalette.raised : (isActive ? AppPalette.accentSurface : AppPalette.field)
+            let fill = pressed ? AppPalette.selection : hovered ? AppPalette.hover : resting
             fill.setFill()
-            buttonShape.fill()
+            let shape = buttonShape
+            shape.fill()
+            if outlined {
+                (hovered ? AppPalette.folderTint : AppPalette.titleBarRule).setStroke()
+                shape.lineWidth = 1 / (window?.backingScaleFactor ?? 1)
+                shape.stroke()
+            }
         }
 
-        let symbolColor = isEnabled ? AppPalette.secondaryText : AppPalette.disabledText
+        let accented = style == .project || style == .jump || style == .command || isActive
+        let symbolColor = !isEnabled ? AppPalette.disabledText : accented ? AppPalette.accent : AppPalette.secondaryText
         let symbolWidth = symbol?.size.width ?? 0
         let symbolX = title.isEmpty ? bounds.midX - symbolWidth / 2 : bounds.minX + Self.horizontalInset
         draw(symbol, at: symbolX, tint: symbolColor)
         guard !title.isEmpty else { return }
 
-        let titleX = symbolX + symbolWidth + Self.symbolGap
+        let titleX = symbolX + (style == .command ? 18 : symbolWidth) + Self.symbolGap
         var titleEnd = bounds.maxX - Self.horizontalInset
         if showsChevron {
             let chevronX = titleEnd - (Self.chevron?.size.width ?? 0)
-            draw(Self.chevron, at: chevronX, tint: symbolColor)
+            draw(Self.chevron, at: chevronX, tint: AppPalette.mutedText)
             titleEnd = chevronX - Self.symbolGap
+        } else if let shortcut {
+            let attributes: [NSAttributedString.Key: Any] = [
+                .font: Self.shortcutFont, .foregroundColor: isEnabled ? AppPalette.mutedText : AppPalette.disabledText
+            ]
+            let height = (shortcut as NSString).size(withAttributes: attributes).height
+            let x = titleEnd - shortcutWidth
+            (shortcut as NSString).draw(at: NSPoint(x: x, y: floor(bounds.midY - height / 2)), withAttributes: attributes)
+            titleEnd = x - 12
         }
 
         let attributes: [NSAttributedString.Key: Any] = [
             .font: textFont, .paragraphStyle: Self.paragraph,
-            .foregroundColor: isEnabled ? AppPalette.text : AppPalette.disabledText
+            .foregroundColor: !isEnabled ? AppPalette.disabledText : style == .search ? AppPalette.secondaryText : AppPalette.text
         ]
         let text = title as NSString
         let height = ceil(text.size(withAttributes: attributes).height)

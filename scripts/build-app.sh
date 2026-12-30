@@ -62,7 +62,7 @@ cat > "$contents_dir/Info.plist" <<PLIST
     <key>CFBundleShortVersionString</key>
     <string>2026.12.30</string>
     <key>CFBundleVersion</key>
-    <string>8</string>
+    <string>9</string>
     <key>LSMinimumSystemVersion</key>
     <string>15.0</string>
     <key>NSHighResolutionCapable</key>

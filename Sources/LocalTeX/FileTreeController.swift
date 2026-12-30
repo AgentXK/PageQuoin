@@ -38,26 +38,12 @@ final class FileTreeController: NSViewController, NSOutlineViewDataSource, NSOut
         let container = NSView()
         view = container
 
-        let title = SidebarAppearance.heading("Files")
         let newFile = headerButton(symbol: "doc.badge.plus", label: "New File", action: #selector(createFile(_:)))
         let newFolder = headerButton(symbol: "folder.badge.plus", label: "New Folder", action: #selector(createFolder(_:)))
         creationButtons = [newFile, newFolder]
 
-        let header = NSView()
+        let header = SidebarAppearance.header("Files", buttons: creationButtons)
         header.menu = contextMenu(for: -1)
-        for child in [title, newFile, newFolder] {
-            child.translatesAutoresizingMaskIntoConstraints = false
-            header.addSubview(child)
-        }
-        NSLayoutConstraint.activate([
-            title.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: SidebarAppearance.titleInset),
-            title.centerYAnchor.constraint(equalTo: header.centerYAnchor),
-            newFile.leadingAnchor.constraint(greaterThanOrEqualTo: title.trailingAnchor, constant: 6),
-            newFile.trailingAnchor.constraint(equalTo: newFolder.leadingAnchor, constant: -4),
-            newFile.centerYAnchor.constraint(equalTo: header.centerYAnchor),
-            newFolder.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -10),
-            newFolder.centerYAnchor.constraint(equalTo: header.centerYAnchor)
-        ])
 
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("ProjectEntry"))
         column.resizingMask = .autoresizingMask
@@ -78,7 +64,7 @@ final class FileTreeController: NSViewController, NSOutlineViewDataSource, NSOut
         tree.setAccessibilityLabel("Project Files")
 
         emptyLabel.font = .systemFont(ofSize: 12)
-        emptyLabel.textColor = AppPalette.secondaryText
+        emptyLabel.textColor = AppPalette.mutedText
         emptyLabel.alignment = .center
         emptyLabel.maximumNumberOfLines = 2
 
@@ -107,7 +93,6 @@ final class FileTreeController: NSViewController, NSOutlineViewDataSource, NSOut
         }
         NSLayoutConstraint.activate([
             header.topAnchor.constraint(equalTo: container.topAnchor),
-            header.heightAnchor.constraint(equalToConstant: SidebarAppearance.headerHeight),
             body.topAnchor.constraint(equalTo: header.bottomAnchor),
             body.bottomAnchor.constraint(equalTo: container.bottomAnchor)
         ])
@@ -267,7 +252,7 @@ final class FileTreeController: NSViewController, NSOutlineViewDataSource, NSOut
         button.bezelStyle = .accessoryBarAction
         button.showsBorderOnlyWhileMouseInside = true
         button.controlSize = .small
-        button.contentTintColor = AppPalette.secondaryText
+        button.contentTintColor = AppPalette.accent
         button.toolTip = label
         button.setAccessibilityLabel(label)
         button.widthAnchor.constraint(equalToConstant: 24).isActive = true
@@ -378,7 +363,7 @@ final class FileTreeController: NSViewController, NSOutlineViewDataSource, NSOut
     }
 
     func outlineView(_ outlineView: NSOutlineView, rowViewForItem item: Any) -> NSTableRowView? {
-        PaletteSelectionRow.reusable(in: outlineView)
+        PaletteSelectionRow.reusable(in: outlineView, sidebar: true)
     }
 
     func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {
@@ -391,10 +376,16 @@ final class FileTreeController: NSViewController, NSOutlineViewDataSource, NSOut
         let label = main ? "\(name) (Main Document)" : name
         cell.textField?.stringValue = name
         cell.textField?.font = .systemFont(ofSize: 13, weight: main ? .semibold : .regular)
+        cell.textField?.textColor = entry.isDirectory || entry.kind != nil ? AppPalette.text : AppPalette.mutedText
         cell.needsLayout = true
         cell.setAccessibilityLabel(label)
-        let symbol = main ? "doc.text.fill" : (entry.isDirectory ? "folder" : entry.kind?.symbol ?? "doc")
-        cell.setIcon(symbol, tint: main ? AppPalette.accent : AppPalette.secondaryText)
+        if entry.isDirectory {
+            cell.setIcon("folder.fill", tint: AppPalette.folderTint)
+        } else if let icon = entry.kind?.icon(for: name) {
+            cell.setIcon(main ? "doc.text.fill" : icon.symbol, tint: icon.tint)
+        } else {
+            cell.setIcon("doc", tint: AppPalette.mutedText)
+        }
         return cell
     }
 }
@@ -427,7 +418,6 @@ private final class FileTreeCell: SidebarTextCell {
         icon.imageScaling = .scaleProportionallyDown
         icon.symbolConfiguration = .init(pointSize: 13, weight: .medium)
         let label = NSTextField(labelWithString: "")
-        label.textColor = AppPalette.text
         label.lineBreakMode = .byTruncatingMiddle
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         for child in [icon, label] {
@@ -439,10 +429,10 @@ private final class FileTreeCell: SidebarTextCell {
         NSLayoutConstraint.activate([
             icon.leadingAnchor.constraint(equalTo: leadingAnchor),
             icon.centerYAnchor.constraint(equalTo: centerYAnchor),
-            icon.widthAnchor.constraint(equalToConstant: 15),
-            icon.heightAnchor.constraint(equalToConstant: 15),
-            label.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 6),
-            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            icon.widthAnchor.constraint(equalToConstant: 16),
+            icon.heightAnchor.constraint(equalToConstant: 16),
+            label.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 5),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
             label.centerYAnchor.constraint(equalTo: centerYAnchor)
         ])
     }

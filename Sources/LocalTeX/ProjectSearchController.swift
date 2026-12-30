@@ -21,6 +21,7 @@ final class ProjectSearchController: NSWindowController, NSSearchFieldDelegate, 
     private let replacementRow = NSStackView()
     private let table = NSTableView()
     private let status = NSTextField(labelWithString: "Enter text to search")
+    private let shortcuts = NSTextField(labelWithString: "")
     private let navigateButton = NSButton(title: "Go to Match", target: nil, action: nil)
     private var searchTask: Task<Void, Never>?
     private var catalogTask: Task<ProjectFileCatalog, Never>?
@@ -54,7 +55,7 @@ final class ProjectSearchController: NSWindowController, NSSearchFieldDelegate, 
         self.root = root
         self.mode = mode
         let sheet = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 620, height: 402),
+            contentRect: NSRect(x: 0, y: 0, width: 620, height: mode.isFileSearch ? 344 : 402),
             styleMask: [.titled],
             backing: .buffered,
             defer: false
@@ -112,10 +113,13 @@ final class ProjectSearchController: NSWindowController, NSSearchFieldDelegate, 
     private func installContent(in window: NSWindow) {
         window.title = mode.isFileSearch ? "Quick Open" : "Find in Project"
         window.backgroundColor = AppPalette.window
-        let content = NSView()
+        let content = WorkspaceSurface(AppPalette.window)
         window.contentView = content
 
+        searchField.controlSize = .large
+        searchField.font = .systemFont(ofSize: 14)
         searchField.placeholderString = mode.isFileSearch ? "File name or path, @section, :line" : "Search text files in this project"
+        if mode.isFileSearch { searchField.toolTip = "main.tex:42   ·   :42   ·   @section" }
         searchField.setAccessibilityLabel(mode.isFileSearch ? "File, section or line" : "Search project")
         searchField.sendsSearchStringImmediately = true
         searchField.target = self
@@ -140,6 +144,8 @@ final class ProjectSearchController: NSWindowController, NSSearchFieldDelegate, 
             replaceToggle.setAccessibilityIdentifier("ProjectReplaceToggle")
             searchRow.addArrangedSubview(replaceToggle)
             replacementField.placeholderString = "Replace with (leave empty to remove matches)"
+            replacementField.bezelStyle = .roundedBezel
+            replacementField.font = .systemFont(ofSize: 13)
             replacementField.setAccessibilityLabel("Replacement text")
             replacementField.setAccessibilityIdentifier("ProjectReplacementText")
             replacementField.delegate = self
@@ -161,25 +167,36 @@ final class ProjectSearchController: NSWindowController, NSSearchFieldDelegate, 
         table.addTableColumn(column)
         table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
         table.headerView = nil
-        table.style = mode.isFileSearch ? .plain : .inset
+        table.style = .fullWidth
         table.backgroundColor = AppPalette.editor
-        table.rowHeight = 41
+        table.rowHeight = 44
+        table.intercellSpacing = NSSize(width: 2, height: 1)
         table.dataSource = self
         table.delegate = self
         table.target = self
         table.doubleAction = #selector(navigate(_:))
         table.setAccessibilityLabel(mode.isFileSearch ? "Quick Open results" : "Search results")
+        let resultsPane = WorkspaceSurface(AppPalette.editor)
+        let topRule = WorkspaceSurface(AppPalette.rule)
+        let bottomRule = WorkspaceSurface(AppPalette.rule)
         let scroll = NSScrollView()
-        scroll.borderType = .bezelBorder
+        scroll.borderType = .noBorder
+        scroll.automaticallyAdjustsContentInsets = false
         scroll.backgroundColor = AppPalette.editor
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.documentView = table
 
-        status.font = .systemFont(ofSize: 11)
+        status.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
         status.textColor = AppPalette.secondaryText
         status.lineBreakMode = .byTruncatingTail
         status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        shortcuts.font = .systemFont(ofSize: 11.5, weight: .medium)
+        shortcuts.textColor = AppPalette.mutedText
+        shortcuts.isHidden = true
+        let footer = NSStackView(views: [status, shortcuts])
+        footer.alignment = .centerY
+        footer.spacing = 18
         let cancel = NSButton(title: "Cancel", target: self, action: #selector(dismiss))
         cancel.keyEquivalent = "\u{1b}"
         if mode.isFileSearch { navigateButton.title = "Open" }
@@ -188,27 +205,43 @@ final class ProjectSearchController: NSWindowController, NSSearchFieldDelegate, 
         navigateButton.keyEquivalent = "\r"
         navigateButton.isEnabled = false
 
-        for child in [inputControls, scroll, status, cancel, navigateButton] {
+        for child in [inputControls, resultsPane, footer, cancel, navigateButton] {
             child.translatesAutoresizingMaskIntoConstraints = false
             content.addSubview(child)
         }
+        for child in [scroll, topRule, bottomRule] {
+            child.translatesAutoresizingMaskIntoConstraints = false
+            resultsPane.addSubview(child)
+        }
+        for rule in [topRule, bottomRule] {
+            NSLayoutConstraint.activate([
+                rule.leadingAnchor.constraint(equalTo: resultsPane.leadingAnchor),
+                rule.trailingAnchor.constraint(equalTo: resultsPane.trailingAnchor),
+                rule.heightAnchor.constraint(equalToConstant: 1)
+            ])
+        }
         NSLayoutConstraint.activate([
-            inputControls.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
-            inputControls.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
-            inputControls.topAnchor.constraint(equalTo: content.topAnchor, constant: 20),
-            scroll.leadingAnchor.constraint(equalTo: inputControls.leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: inputControls.trailingAnchor),
-            scroll.topAnchor.constraint(equalTo: inputControls.bottomAnchor, constant: 12),
-            scroll.bottomAnchor.constraint(equalTo: navigateButton.topAnchor, constant: -14),
-            status.leadingAnchor.constraint(equalTo: scroll.leadingAnchor),
-            status.centerYAnchor.constraint(equalTo: navigateButton.centerYAnchor),
-            status.trailingAnchor.constraint(lessThanOrEqualTo: cancel.leadingAnchor, constant: -12),
+            inputControls.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 14),
+            inputControls.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -14),
+            inputControls.topAnchor.constraint(equalTo: content.topAnchor, constant: 13),
+            resultsPane.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            resultsPane.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            resultsPane.topAnchor.constraint(equalTo: inputControls.bottomAnchor, constant: 12),
+            resultsPane.bottomAnchor.constraint(equalTo: navigateButton.topAnchor, constant: -12),
+            topRule.topAnchor.constraint(equalTo: resultsPane.topAnchor),
+            bottomRule.bottomAnchor.constraint(equalTo: resultsPane.bottomAnchor),
+            scroll.leadingAnchor.constraint(equalTo: resultsPane.leadingAnchor, constant: 6),
+            scroll.trailingAnchor.constraint(equalTo: resultsPane.trailingAnchor, constant: -6),
+            scroll.topAnchor.constraint(equalTo: resultsPane.topAnchor, constant: 5),
+            scroll.bottomAnchor.constraint(equalTo: resultsPane.bottomAnchor, constant: -5),
+            footer.leadingAnchor.constraint(equalTo: inputControls.leadingAnchor, constant: 2),
+            footer.centerYAnchor.constraint(equalTo: navigateButton.centerYAnchor),
+            footer.trailingAnchor.constraint(lessThanOrEqualTo: cancel.leadingAnchor, constant: -12),
             cancel.trailingAnchor.constraint(equalTo: navigateButton.leadingAnchor, constant: -8),
             cancel.centerYAnchor.constraint(equalTo: navigateButton.centerYAnchor),
-            navigateButton.trailingAnchor.constraint(equalTo: scroll.trailingAnchor),
-            navigateButton.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -16)
+            navigateButton.trailingAnchor.constraint(equalTo: inputControls.trailingAnchor),
+            navigateButton.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -12)
         ])
-        window.setContentSize(NSSize(width: 620, height: 402))
     }
 
     @objc private func queryChanged(_ sender: NSSearchField) {
@@ -356,13 +389,15 @@ final class ProjectSearchController: NSWindowController, NSSearchFieldDelegate, 
             else if catalog.limited { status.stringValue = summary + " · Project scan limit reached" }
             else if sections && batch.total == 0 { status.stringValue = filter.isEmpty ? "No section headings" : "No matching sections" }
             else if let line { status.stringValue = "\(summary) · Jump to line \(line)" }
-            else { status.stringValue = summary + (sections ? " · ↑↓ Select   ↩ Go" : " · main.tex:42   :42   @section") }
+            else { status.stringValue = summary }
             if openWhenReady { navigate(nil) }
         }
     }
 
     private func replaceResults(_ updatedResults: [ProjectSearchResult]) {
         results = updatedResults
+        shortcuts.isHidden = !mode.isFileSearch || results.isEmpty
+        if !shortcuts.isHidden { shortcuts.stringValue = "↑↓  Select      ↩  \(navigateButton.title)" }
         table.reloadData()
         if !results.isEmpty {
             table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
@@ -452,7 +487,8 @@ final class ProjectSearchController: NSWindowController, NSSearchFieldDelegate, 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
         switch results[row] {
         case .replacementFile: 30
-        case let .text(match) where match.after != nil: 57
+        case let .text(match) where match.after != nil: 61
+        case let .file(entry, _) where !entry.hasSubtitle: 32
         default: tableView.rowHeight
         }
     }
@@ -586,20 +622,19 @@ struct ProjectFileCatalog: Sendable {
     struct Entry: Sendable {
         let url: URL
         let path: String
-        let symbol: String
+        let kind: ProjectFileKind
         let title: String
-        let isEditable: Bool
         let sectionRange: NSRange?
         let foldedName: String
         let foldedPath: String
+        var hasSubtitle: Bool { sectionRange != nil || path != title }
 
         init(url: URL, relativeTo root: URL, kind: ProjectFileKind, heading: TeXOutlineHeading? = nil, parent: String? = nil) {
             self.url = url
             let relative = url.pathComponents.dropFirst(root.pathComponents.count).joined(separator: "/")
             path = parent.map { relative + "  ›  " + $0 } ?? relative
-            symbol = heading == nil ? kind.symbol : "list.bullet"
+            self.kind = kind
             title = heading?.title ?? url.lastPathComponent
-            isEditable = kind.isEditable
             sectionRange = heading?.range
             foldedName = QuickOpenMatcher.fold(title)
             foldedPath = heading == nil ? QuickOpenMatcher.fold(relative) : foldedName
@@ -671,7 +706,7 @@ struct ProjectFileCatalog: Sendable {
         var matches: [(rank: (Int, Int), index: Int)] = []
         for (index, entry) in entries.enumerated() {
             guard !Task.isCancelled else { return ([], 0) }
-            if editableOnly && !entry.isEditable { continue }
+            if editableOnly && !entry.kind.isEditable { continue }
             if let rank = matcher.rank(name: entry.foldedName, path: entry.foldedPath) {
                 matches.append((rank, index))
             }
@@ -683,9 +718,11 @@ struct ProjectFileCatalog: Sendable {
 
 private struct ProjectMatch: Sendable {
     let url: URL
+    let kind: ProjectFileKind
     let path: String
     let line: Int
     let preview: String
+    let previewRange: NSRange
     let after: String?
     let range: NSRange
 }
@@ -729,7 +766,7 @@ private enum ProjectSearch {
             guard !Task.isCancelled else { break }
             guard let info = try? file.resourceValues(forKeys: keys),
                   info.isRegularFile == true, info.isSymbolicLink != true,
-                  ProjectFileKind.detect(for: file)?.isEditable == true else { continue }
+                  let kind = ProjectFileKind.detect(for: file), kind.isEditable else { continue }
             let file = file.standardizedFileURL
             let source: String?
             let version: ProjectReplacementFile.Version?
@@ -758,7 +795,7 @@ private enum ProjectSearch {
             }
             let path = file.pathComponents.dropFirst(rootDepth).joined(separator: "/")
             let start = batch.matches.endIndex
-            collectMatches(in: source as NSString, query: query, replacement: replacement, file: file, path: path,
+            collectMatches(in: source as NSString, query: query, replacement: replacement, file: file, kind: kind, path: path,
                            batch: &batch)
             if let version, start < batch.matches.endIndex {
                 batch.replacementFiles.append(ProjectReplacementFile(url: file, path: path, version: version,
@@ -780,7 +817,7 @@ private enum ProjectSearch {
         return ProjectTextEncoding.decode(data)?.text
     }
 
-    private static func collectMatches(in source: NSString, query: String, replacement: String?, file: URL,
+    private static func collectMatches(in source: NSString, query: String, replacement: String?, file: URL, kind: ProjectFileKind,
                                        path: String, batch: inout Batch) {
         var offset = 0
         var line = 0
@@ -819,38 +856,52 @@ private enum ProjectSearch {
                 let tail = source.substring(with: NSRange(location: tailStart, length: NSMaxRange(range) - tailStart))
                 return leading + before + replacement + tail + trailing
             }
-            batch.matches.append(ProjectMatch(url: file, path: path, line: line, preview: preview, after: after, range: match))
+            // Identify this occurrence, even if the same line contains several identical matches.
+            let visibleMatch = NSIntersectionRange(range, match)
+            let previewRange = NSRange(location: leading.utf16.count + match.location - range.location,
+                                       length: visibleMatch.length)
+            batch.matches.append(ProjectMatch(url: file, kind: kind, path: path, line: line, preview: preview,
+                                               previewRange: previewRange, after: after, range: match))
         }
     }
 }
 
 @MainActor
 private final class SearchMatchCell: NSTableCellView {
+    private static let sourceFont = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+    private static let matchFont = NSFont.monospacedSystemFont(ofSize: 12, weight: .bold)
+    private static let previewStyle: NSParagraphStyle = {
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byTruncatingTail
+        return style
+    }()
     private let path = NSTextField(labelWithString: "")
     private let snippet = NSTextField(labelWithString: "")
     private let replacementSnippet = NSTextField(labelWithString: "")
     private let icon = NSImageView()
-    private lazy var labelLeading = path.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8)
-    private lazy var labelTop = path.topAnchor.constraint(equalTo: topAnchor, constant: 4)
+    private lazy var labelLeading = path.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 37)
+    private lazy var labelTop = path.topAnchor.constraint(equalTo: topAnchor, constant: 5)
 
     init() {
         super.init(frame: .zero)
-        path.font = .systemFont(ofSize: 11, weight: .semibold)
-        path.textColor = AppPalette.text
-        snippet.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        path.font = .systemFont(ofSize: 11.5, weight: .medium)
+        path.textColor = AppPalette.secondaryText
+        snippet.font = Self.sourceFont
         snippet.textColor = AppPalette.text
         replacementSnippet.font = snippet.font
         replacementSnippet.textColor = AppPalette.success
         icon.translatesAutoresizingMaskIntoConstraints = false
-        icon.contentTintColor = AppPalette.secondaryText
         icon.symbolConfiguration = .init(pointSize: 14, weight: .medium)
         addSubview(icon)
         for label in [path, snippet, replacementSnippet] {
+            label.usesSingleLineMode = true
+            label.maximumNumberOfLines = 1
             label.lineBreakMode = .byTruncatingTail
             label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             label.translatesAutoresizingMaskIntoConstraints = false
             addSubview(label)
         }
+        path.lineBreakMode = .byTruncatingMiddle
         NSLayoutConstraint.activate([
             icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 9),
             icon.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -870,34 +921,56 @@ private final class SearchMatchCell: NSTableCellView {
 
     required init?(coder: NSCoder) { nil }
 
+    private static func sourcePreview(_ text: String, color: NSColor, highlight: NSRange? = nil) -> NSAttributedString {
+        // Attributed text uses its own line-break mode, overriding the field's truncation.
+        let preview = NSMutableAttributedString(string: text, attributes: [
+            .font: sourceFont, .foregroundColor: color, .paragraphStyle: previewStyle
+        ])
+        if let highlight {
+            preview.addAttributes([.foregroundColor: AppPalette.accent, .font: matchFont], range: highlight)
+        }
+        return preview
+    }
+
+    private func showIcon(for url: URL, kind: ProjectFileKind, isSection: Bool = false) {
+        let (symbol, color) = isSection ? ("list.bullet", AppPalette.accent) : kind.icon(for: url.lastPathComponent)
+        icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        icon.contentTintColor = color
+    }
+
     func update(_ result: ProjectSearchResult) {
         switch result {
         case let .text(match):
-            icon.isHidden = true
+            icon.isHidden = match.after != nil
+            if !icon.isHidden { showIcon(for: match.url, kind: match.kind) }
             replacementSnippet.isHidden = match.after == nil
-            labelLeading.constant = 8
-            labelTop.constant = 4
+            labelLeading.constant = icon.isHidden ? 30 : 37
+            labelTop.constant = 5
             path.stringValue = "\(match.path):\(match.line)"
-            snippet.textColor = match.after == nil ? AppPalette.text : AppPalette.error
-            snippet.stringValue = match.after == nil ? match.preview : "− " + match.preview
-            replacementSnippet.stringValue = match.after.map { "+ " + $0 } ?? ""
+            if let after = match.after {
+                snippet.attributedStringValue = Self.sourcePreview("− " + match.preview, color: AppPalette.error)
+                replacementSnippet.attributedStringValue = Self.sourcePreview("+ " + after, color: AppPalette.success)
+            } else {
+                snippet.attributedStringValue = Self.sourcePreview(match.preview, color: AppPalette.text,
+                                                                   highlight: match.previewRange)
+                replacementSnippet.stringValue = ""
+            }
             let description = [path.stringValue, snippet.stringValue, replacementSnippet.stringValue].filter { !$0.isEmpty }
             toolTip = description.joined(separator: "\n")
             setAccessibilityLabel(description.joined(separator: ", "))
         case let .file(entry, line):
             icon.isHidden = false
             replacementSnippet.isHidden = true
-            icon.image = NSImage(systemSymbolName: entry.symbol, accessibilityDescription: nil)
-            labelLeading.constant = 36
-            let hasSubtitle = entry.sectionRange != nil || entry.path != entry.title
-            labelTop.constant = hasSubtitle ? 4 : 12
-            path.font = .systemFont(ofSize: 12, weight: .semibold)
+            showIcon(for: entry.url, kind: entry.kind, isSection: entry.sectionRange != nil)
+            labelTop.constant = entry.hasSubtitle ? 5 : 8
+            path.font = .systemFont(ofSize: 13, weight: .medium)
+            path.textColor = AppPalette.text
             path.stringValue = entry.title + (line.map { "  ·  Line \($0)" } ?? "")
-            snippet.font = .systemFont(ofSize: 11)
+            snippet.font = .systemFont(ofSize: 11.5)
             snippet.textColor = AppPalette.secondaryText
             snippet.lineBreakMode = .byTruncatingMiddle
-            snippet.stringValue = hasSubtitle ? entry.path : ""
-            let description = hasSubtitle ? path.stringValue + "\n" + entry.path : path.stringValue
+            snippet.stringValue = entry.hasSubtitle ? entry.path : ""
+            let description = entry.hasSubtitle ? path.stringValue + "\n" + entry.path : path.stringValue
             toolTip = description
             setAccessibilityLabel(description)
         case .replacementFile:

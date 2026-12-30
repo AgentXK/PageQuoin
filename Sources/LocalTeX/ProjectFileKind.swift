@@ -11,11 +11,16 @@ enum ProjectFileKind: String {
     var isBuildSource: Bool { self == .latex || self == .typst }
     var isEditable: Bool { isBuildSource || self == .text }
 
-    var symbol: String {
+    // Tabs, search results and the sidebar share the same visual file types.
+    func icon(for name: String) -> (symbol: String, tint: NSColor) {
         switch self {
-        case .latex, .typst, .text: "doc.text"
-        case .image: "photo"
-        case .pdf: "doc.richtext"
+        case .latex: ("doc.text", AppPalette.accent)
+        case .typst: ("doc.text", AppPalette.syntaxArgument)
+        case .text where (name as NSString).pathExtension.lowercased() == "bib":
+            ("books.vertical", AppPalette.syntaxMath)
+        case .text: ("doc.text", AppPalette.mutedText)
+        case .image: ("photo", AppPalette.syntaxArgument)
+        case .pdf: ("doc.richtext", AppPalette.error)
         }
     }
 

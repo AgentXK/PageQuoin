@@ -97,7 +97,7 @@ final class SourceEditorController: NSViewController, NSTextViewDelegate, @preco
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
         textView.textContainer?.widthTracksTextView = true
-        textView.textContainerInset = NSSize(width: 5, height: 18)
+        textView.textContainerInset = NSSize(width: 5, height: 12)
         textView.textContainer?.lineFragmentPadding = 3
         textView.isRichText = false
         textView.backgroundColor = AppPalette.editor
@@ -448,7 +448,10 @@ final class SourceEditorController: NSViewController, NSTextViewDelegate, @preco
         }
         guard usesLaTeXSyntax || usesBibTeXSyntax else { return }
         let tokens = usesBibTeXSyntax ? Self.bibTokens : Self.tokens
-        let colors = [AppPalette.syntaxComment, AppPalette.syntaxCommand, AppPalette.syntaxMath, AppPalette.syntaxArgument]
+        let colors = usesBibTeXSyntax
+            ? [AppPalette.syntaxComment, AppPalette.syntaxCommand, AppPalette.syntaxMath, AppPalette.syntaxArgument]
+            : [AppPalette.syntaxComment, AppPalette.syntaxCommand, AppPalette.syntaxArgument,
+               AppPalette.syntaxCommand, AppPalette.syntaxMath, AppPalette.mutedText]
         let contents = source.substring(with: range)
         tokens.enumerateMatches(in: contents, range: NSRange(location: 0, length: range.length)) { match, _, _ in
             guard let match else { return }
@@ -461,9 +464,13 @@ final class SourceEditorController: NSViewController, NSTextViewDelegate, @preco
         }
     }
 
-    // Escaped symbols are consumed as commands before they can start comments or math.
+    // Tint literal names, leaving prose (including section titles) in the body color.
+    // Complex or unfinished groups fall through to the ordinary single-token matches.
     private static let tokens = try! NSRegularExpression(
-        pattern: #"(%[^\r\n]*)|(\\(?:[A-Za-z@]+\*?|[^\r\n\[\]()]))|(\${1,2}|\\[\[\]()])|([{}])"#
+        pattern: #"(%[^\r\n]*)"#
+            + #"|(\\(?:begin|end|documentclass|usepackage|label|input|include|subfile|includegraphics|bibliography|addbibresource|bibliographystyle|(?i:\#(LaTeXCompletion.referenceCommandNames.joined(separator: "|"))))\*?)"#
+            + #"\h*(?:\[[^\]\\%{}$\r\n]*\]\h*){0,2}\{([^{}\\%$\r\n]+)\}"#
+            + #"|(\\(?:[A-Za-z@]+\*?|[^\r\n\[\]()]))|(\${1,2}|\\[\[\]()])|([{}])"#
     )
     private static let bibTokens = try! NSRegularExpression(
         pattern: #"(?im)(^\h*(?:%|@comment\b)[^\r\n]*)|^\h*(@[a-z]+)(?:\h*[{(]\h*([^\s,={}()]+)(?=\h*,))?|(?:^|(?<=,))\h*([a-z][a-z0-9_-]*)(?=\h*=)"#
@@ -872,6 +879,7 @@ private final class LineNumberRuler: NSRulerView {
     private weak var textView: LaTeXTextView?
     private var lineStarts = SourceLineStarts("")
     private let numberFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+    private let currentFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
 
     init(scrollView: NSScrollView, textView: LaTeXTextView) {
         self.textView = textView
@@ -879,7 +887,7 @@ private final class LineNumberRuler: NSRulerView {
         clientView = textView
         reservedThicknessForMarkers = 0
         reservedThicknessForAccessoryView = 0
-        ruleThickness = 41
+        ruleThickness = 38
     }
 
     required init(coder: NSCoder) { fatalError("LineNumberRuler requires a text view") }
@@ -887,7 +895,7 @@ private final class LineNumberRuler: NSRulerView {
     func update(_ lineStarts: SourceLineStarts) {
         self.lineStarts = lineStarts
         let width = ceil((String(lineStarts.offsets.count) as NSString).size(withAttributes: [.font: numberFont]).width)
-        let thickness = max(41, width + 20)
+        let thickness = max(38, width + 20)
         if ruleThickness != thickness { ruleThickness = thickness }
         needsDisplay = true
     }
@@ -902,14 +910,21 @@ private final class LineNumberRuler: NSRulerView {
         guard !dirtyRect.isEmpty else { return }
         AppPalette.gutter.setFill()
         dirtyRect.fill()
-        AppPalette.rule.setFill()
-        NSRect(x: bounds.maxX - 1, y: dirtyRect.minY, width: 1, height: dirtyRect.height).fill()
 
         guard let textView, let layout = textView.layoutManager, let container = textView.textContainer else { return }
         let origin = textView.textContainerOrigin
         let visibleRect = textView.visibleRect.offsetBy(dx: -origin.x, dy: -origin.y)
         let glyphs = layout.glyphRange(forBoundingRect: visibleRect, in: container)
         let currentRow = textView.currentVisualRow
+        // The caret may be on a continuation row with no printed line number.
+        let row = convert(currentRow, from: textView)
+        let band = NSRect(x: 0, y: row.minY, width: bounds.width, height: row.height).intersection(dirtyRect)
+        if !band.isEmpty {
+            AppPalette.currentLine.setFill()
+            band.fill()
+            AppPalette.lineMarker.setFill()
+            NSRect(x: 0, y: band.minY, width: 2, height: band.height).fill()
+        }
         layout.enumerateLineFragments(forGlyphRange: glyphs) { fragment, _, _, glyphRange, _ in
             let start = layout.characterIndexForGlyph(at: glyphRange.location)
             let index = self.lineStarts.index(containing: start)
@@ -927,14 +942,9 @@ private final class LineNumberRuler: NSRulerView {
         let line = convert(fragment, from: textView)
         guard line.maxY >= dirtyRect.minY, line.minY <= dirtyRect.maxY else { return }
         let isCurrent = currentRow.minY <= fragment.midY && fragment.midY < currentRow.maxY
-        if isCurrent {
-            let marker = NSRect(x: 5, y: line.minY + 2, width: bounds.width - 10, height: line.height - 4)
-            AppPalette.selection.setFill()
-            NSBezierPath(roundedRect: marker, xRadius: 4, yRadius: 4).fill()
-        }
         let label = String(number) as NSString
         let attributes: [NSAttributedString.Key: Any] = [
-            .font: numberFont, .foregroundColor: isCurrent ? AppPalette.accent : AppPalette.mutedText
+            .font: isCurrent ? currentFont : numberFont, .foregroundColor: isCurrent ? AppPalette.accent : AppPalette.mutedText
         ]
         let size = label.size(withAttributes: attributes)
         label.draw(at: NSPoint(x: bounds.maxX - size.width - 10, y: line.midY - size.height / 2), withAttributes: attributes)
