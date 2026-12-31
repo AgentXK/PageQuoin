@@ -76,7 +76,7 @@ final class SourceEditorController: NSViewController, NSTextViewDelegate, @preco
             isSettingSource = true
             textView.resetTypingAssistance()
             textView.string = newValue
-            applyTypography()
+            applyTypography(.current)
             isSettingSource = false
             textView.setSelectedRange(NSRange(location: 0, length: 0))
             updateLineNumbers()
@@ -126,10 +126,10 @@ final class SourceEditorController: NSViewController, NSTextViewDelegate, @preco
         textView.textStorage?.delegate = self
         textView.onUnmark = { [weak self] in
             guard let self else { return }
-            if typographyPending { applyTypography() }
+            if typographyPending { applyTypography(.current) }
             if pendingHighlight != nil { scheduleHighlighting() }
         }
-        applyTypography()
+        applyTypography(.current)
 
         scrollView.documentView = textView
         let ruler = LineNumberRuler(scrollView: scrollView, textView: textView)
@@ -340,7 +340,7 @@ final class SourceEditorController: NSViewController, NSTextViewDelegate, @preco
     func textDidChange(_ notification: Notification) {
         guard !isSettingSource else { return }
         if typographyPending || textView.undoManager?.isUndoing == true || textView.undoManager?.isRedoing == true {
-            applyTypography()
+            applyTypography(.current)
         }
         updateLineNumbers()
         onChange?(textView.string)
@@ -361,16 +361,15 @@ final class SourceEditorController: NSViewController, NSTextViewDelegate, @preco
     }
 
     @objc private func typographyDidChange(_ notification: Notification) {
-        applyTypography()
+        applyTypography(.current)
     }
 
-    private func applyTypography() {
+    func applyTypography(_ typography: EditorTypography) {
         guard !textView.hasMarkedText() else {
             typographyPending = true
             return
         }
         typographyPending = false
-        let typography = EditorTypography.current
         let font = typography.font
         let style = NSMutableParagraphStyle()
         let fontHeight = textView.layoutManager?.defaultLineHeight(for: font) ?? font.pointSize

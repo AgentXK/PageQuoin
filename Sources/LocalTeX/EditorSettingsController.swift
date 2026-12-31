@@ -72,152 +72,319 @@ struct EditorAutosaveSettings: Equatable {
 }
 
 @MainActor
-final class EditorSettingsController: NSWindowController, NSTextFieldDelegate {
-    private let fontPicker = NSPopUpButton()
+final class EditorSettingsController: NSWindowController, NSComboBoxDelegate, NSComboBoxDataSource, NSWindowDelegate {
+    private let appearancePicker = NSSegmentedControl(labels: AppAppearance.allCases.map(\.rawValue),
+                                                      trackingMode: .selectOne, target: nil, action: nil)
+    private let fontPicker = NSComboBox()
+    private let fontNames = ["System Monospace"] + NSFontManager.shared.availableFontFamilies
+        .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     private let sizeField = NSTextField()
     private let sizeStepper = NSStepper()
     private let heightField = NSTextField()
     private let heightStepper = NSStepper()
-    private let autosaveToggle = NSButton(checkboxWithTitle: "Save named files after typing stops", target: nil, action: nil)
+    private let preview = SourceEditorController()
+    private let autosaveToggle = NSSwitch()
     private let autosaveDelay = NSTextField()
+    private let delayLabel = NSTextField(labelWithString: "Delay after typing")
+    private let delayHint = NSTextField(labelWithString: "Minimum \(EditorAutosaveSettings.minimumDelay) ms")
+    private let delayUnit = NSTextField(labelWithString: "ms")
 
     init() {
-        let size = NSSize(width: 414, height: 254)
-        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
-                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
-        window.title = "Editor Settings"
+        let window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable],
+                              backing: .buffered, defer: false)
+        window.title = "\(AppIdentity.displayName) Settings"
+        window.titlebarAppearsTransparent = true
+        window.titlebarSeparatorStyle = .none
         window.backgroundColor = AppPalette.window
         window.isReleasedWhenClosed = false
         window.isRestorable = false
         super.init(window: window)
-        installControls(in: window)
-        window.setContentSize(size)
+        window.delegate = self
+        let content = makeContent()
+        window.setContentSize(content.fittingSize)
+        window.contentView = content
+        window.initialFirstResponder = appearancePicker
         window.center()
     }
 
     required init?(coder: NSCoder) { nil }
 
     override func showWindow(_ sender: Any?) {
-        updateControls()
+        if window?.isVisible != true {
+            refreshAppearance()
+            refreshTypography()
+            refreshAutosave()
+        }
         super.showWindow(sender)
         window?.makeKeyAndOrderFront(sender)
     }
 
-    private func installControls(in window: NSWindow) {
-        let content = NSView()
-        window.contentView = content
+    func windowWillClose(_ notification: Notification) {
+        window?.makeFirstResponder(nil)
+    }
 
-        fontPicker.addItem(withTitle: "System Monospace")
-        fontPicker.menu?.addItem(.separator())
-        let families = NSFontManager.shared.availableFontFamilies
-            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-        for family in families {
-            fontPicker.addItem(withTitle: family)
-            fontPicker.lastItem?.representedObject = family
+    private func makeContent() -> NSView {
+        appearancePicker.target = self
+        appearancePicker.action = #selector(changeAppearance(_:))
+        appearancePicker.selectedSegmentBezelColor = AppPalette.action
+        appearancePicker.setAccessibilityIdentifier("SettingsAppearance")
+        appearancePicker.setAccessibilityLabel("Appearance")
+        for (index, mode) in AppAppearance.allCases.enumerated() {
+            let symbol = switch mode {
+            case .system: "desktopcomputer"
+            case .light: "sun.max"
+            case .dark: "moon"
+            }
+            appearancePicker.setImage(NSImage(systemSymbolName: symbol, accessibilityDescription: nil), forSegment: index)
+            appearancePicker.setWidth(90, forSegment: index)
         }
+
+        fontPicker.usesDataSource = true
+        fontPicker.dataSource = self
+        fontPicker.delegate = self
+        fontPicker.isEditable = true
+        fontPicker.completes = true
+        fontPicker.numberOfVisibleItems = 10
+        fontPicker.placeholderString = "Type or choose a font"
+        fontPicker.toolTip = "Type a font name or choose one from the list"
+        fontPicker.textColor = AppPalette.text
         fontPicker.target = self
         fontPicker.action = #selector(updateTypography(_:))
-        fontPicker.setAccessibilityLabel("Font")
+        fontPicker.setAccessibilityLabel("Font family")
+        fontPicker.setAccessibilityIdentifier("SettingsFont")
+        fontPicker.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let size = numberRow(sizeField, stepper: sizeStepper, id: "SettingsSize", label: "Font size",
+                             unit: "pt", range: EditorTypography.sizeRange, increment: 1)
+        let height = numberRow(heightField, stepper: heightStepper, id: "SettingsHeight", label: "Line height",
+                               unit: "%", range: EditorTypography.lineHeightRange, increment: 5)
+        let metrics = row(size, height)
+        metrics.distribution = .fillEqually
+        metrics.spacing = 48
 
         autosaveToggle.target = self
         autosaveToggle.action = #selector(updateAutosave(_:))
         autosaveToggle.setAccessibilityLabel("Autosave")
-        autosaveDelay.alignment = .right
-        autosaveDelay.font = .monospacedDigitSystemFont(ofSize: 13, weight: .regular)
-        autosaveDelay.target = self
-        autosaveDelay.action = #selector(updateAutosave(_:))
-        autosaveDelay.delegate = self
-        autosaveDelay.setAccessibilityLabel("Autosave delay")
-        autosaveDelay.widthAnchor.constraint(equalToConstant: 80).isActive = true
-        let milliseconds = NSTextField(labelWithString: "ms (minimum 1000)")
-        milliseconds.textColor = AppPalette.secondaryText
-        let delayRow = NSStackView(views: [autosaveDelay, milliseconds])
-        delayRow.alignment = .centerY
-        delayRow.spacing = 7
-
-        let grid = NSGridView(views: [
-            [NSTextField(labelWithString: "Font"), fontPicker],
-            [NSTextField(labelWithString: "Font Size"), numberRow(sizeField, stepper: sizeStepper,
-                                                      label: "Font Size", unit: "pt", range: EditorTypography.sizeRange, increment: 1)],
-            [NSTextField(labelWithString: "Line Height"), numberRow(heightField, stepper: heightStepper,
-                                                      label: "Line Height", unit: "%", range: EditorTypography.lineHeightRange, increment: 5)],
-            [NSTextField(labelWithString: "Autosave"), autosaveToggle],
-            [NSTextField(labelWithString: "Save Delay"), delayRow]
-        ])
-        grid.column(at: 0).xPlacement = .trailing
-        grid.column(at: 1).xPlacement = .leading
-        grid.rowAlignment = .firstBaseline
-        grid.rowSpacing = 12
-        grid.columnSpacing = 16
-        fontPicker.widthAnchor.constraint(equalToConstant: 278).isActive = true
+        autosaveToggle.setAccessibilityIdentifier("SettingsAutosave")
+        configureField(autosaveDelay, id: "SettingsDelay", label: "Autosave delay in milliseconds",
+                       width: 76, action: #selector(updateAutosave(_:)))
+        delayHint.font = .systemFont(ofSize: 11)
+        let delayRow = row(delayLabel, NSView(), delayHint, autosaveDelay, delayUnit)
+        delayRow.setCustomSpacing(14, after: delayHint)
 
         let reset = NSButton(title: "Restore Defaults", target: self, action: #selector(resetSettings(_:)))
-        for subview in [grid, reset] {
-            subview.translatesAutoresizingMaskIntoConstraints = false
-            content.addSubview(subview)
+        reset.setAccessibilityIdentifier("SettingsReset")
+        reset.toolTip = "Restore the system appearance, default editor font and autosave settings"
+        reset.image = NSImage(systemSymbolName: "arrow.counterclockwise", accessibilityDescription: nil)
+        reset.imagePosition = .imageLeading
+        reset.isBordered = false
+        reset.contentTintColor = AppPalette.secondaryText
+        let done = NSButton(title: "Done", target: window, action: #selector(NSWindow.performClose(_:)))
+        done.setAccessibilityIdentifier("SettingsDone")
+        done.keyEquivalent = "\r"
+        done.bezelColor = AppPalette.action
+        done.widthAnchor.constraint(equalToConstant: 82).isActive = true
+
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        let inset: CGFloat = 24
+        stack.edgeInsets = NSEdgeInsets(top: 18, left: inset, bottom: 20, right: inset)
+        stack.widthAnchor.constraint(equalToConstant: 504).isActive = true
+        func add(_ view: NSView, gap: CGFloat = 12) {
+            stack.addArrangedSubview(view)
+            view.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -2 * inset).isActive = true
+            stack.setCustomSpacing(gap, after: view)
         }
-        NSLayoutConstraint.activate([
-            grid.topAnchor.constraint(equalTo: content.topAnchor, constant: 22),
-            grid.centerXAnchor.constraint(equalTo: content.centerXAnchor),
-            reset.trailingAnchor.constraint(equalTo: grid.trailingAnchor),
-            reset.topAnchor.constraint(greaterThanOrEqualTo: grid.bottomAnchor, constant: 12),
-            reset.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -18)
-        ])
+        func separator() {
+            let rule = WorkspaceSurface(AppPalette.rule)
+            rule.heightAnchor.constraint(equalToConstant: 1).isActive = true
+            add(rule, gap: 16)
+        }
+
+        add(row(heading("Appearance", "circle.lefthalf.filled"), NSView(), appearancePicker), gap: 18)
+        separator()
+        add(heading("Editor", "textformat"))
+        add(row(label("Font family"), NSView(), fontPicker))
+        fontPicker.widthAnchor.constraint(equalTo: appearancePicker.widthAnchor).isActive = true
+        add(metrics, gap: 14)
+        add(makePreview(), gap: 18)
+        separator()
+        add(row(heading("Autosave", "clock.arrow.circlepath"), NSView(), autosaveToggle))
+        add(delayRow, gap: 18)
+        separator()
+        add(row(reset, NSView(), done))
+        return stack
     }
 
-    private func numberRow(_ field: NSTextField, stepper: NSStepper, label: String, unit: String,
-                           range: ClosedRange<Int>, increment: Double) -> NSView {
+    private func makePreview() -> NSView {
+        preview.source = #"""
+        \section{Ocean waves}
+        Wave speed is $c = \sqrt{g/k}$.
+        See \cite{stokes1847} for details.
+        """#
+        let scroll = preview.view
+        if let text = (scroll as? NSScrollView)?.documentView as? NSTextView {
+            text.isEditable = false
+            text.isSelectable = false
+            text.usesFindBar = false
+            text.setAccessibilityLabel("Editor preview")
+        }
+        let frame = WorkspaceSurface(AppPalette.rule, radius: 10)
+        scroll.wantsLayer = true
+        scroll.layer?.cornerRadius = 9
+        scroll.layer?.masksToBounds = true
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        frame.addSubview(scroll)
+        NSLayoutConstraint.activate([
+            frame.heightAnchor.constraint(equalToConstant: 96),
+            scroll.leadingAnchor.constraint(equalTo: frame.leadingAnchor, constant: 1),
+            scroll.trailingAnchor.constraint(equalTo: frame.trailingAnchor, constant: -1),
+            scroll.topAnchor.constraint(equalTo: frame.topAnchor, constant: 1),
+            scroll.bottomAnchor.constraint(equalTo: frame.bottomAnchor, constant: -1)
+        ])
+        return frame
+    }
+
+    private func label(_ title: String, color: NSColor = AppPalette.text) -> NSTextField {
+        let field = NSTextField(labelWithString: title)
+        field.textColor = color
+        return field
+    }
+
+    private func heading(_ title: String, _ symbol: String) -> NSStackView {
+        let icon = NSImageView()
+        icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        icon.contentTintColor = AppPalette.accent
+        icon.symbolConfiguration = .init(pointSize: 15, weight: .medium)
+        icon.widthAnchor.constraint(equalToConstant: 20).isActive = true
+        let name = label(title)
+        name.font = .systemFont(ofSize: 14, weight: .semibold)
+        return row(icon, name)
+    }
+
+    private func row(_ views: NSView...) -> NSStackView {
+        let row = NSStackView(views: views)
+        row.alignment = .centerY
+        row.spacing = 8
+        return row
+    }
+
+    private func configureField(_ field: NSTextField, id: String, label: String, width: CGFloat, action: Selector) {
         field.alignment = .right
         field.font = .monospacedDigitSystemFont(ofSize: 13, weight: .regular)
+        field.bezelStyle = .roundedBezel
+        field.textColor = AppPalette.text
         field.target = self
-        field.action = #selector(updateTypography(_:))
+        field.action = action
         field.delegate = self
+        field.setAccessibilityIdentifier(id)
         field.setAccessibilityLabel(label)
-        field.widthAnchor.constraint(equalToConstant: 56).isActive = true
+        field.widthAnchor.constraint(equalToConstant: width).isActive = true
+    }
 
+    private func numberRow(_ field: NSTextField, stepper: NSStepper, id: String, label title: String, unit: String,
+                           range: ClosedRange<Int>, increment: Double) -> NSView {
+        configureField(field, id: id, label: title, width: 54, action: #selector(updateTypography(_:)))
+        field.toolTip = "\(range.lowerBound)–\(range.upperBound) \(unit)"
         stepper.minValue = Double(range.lowerBound)
         stepper.maxValue = Double(range.upperBound)
         stepper.increment = increment
         stepper.valueWraps = false
         stepper.target = self
         stepper.action = #selector(updateTypography(_:))
-        stepper.setAccessibilityLabel(label)
-
-        let suffix = NSTextField(labelWithString: unit)
-        suffix.textColor = AppPalette.secondaryText
-        let row = NSStackView(views: [field, stepper, suffix])
-        row.alignment = .centerY
-        row.spacing = 7
-        return row
+        stepper.setAccessibilityLabel(title)
+        stepper.setAccessibilityIdentifier(id + "Stepper")
+        let controls = row(field, stepper, label(unit, color: AppPalette.secondaryText))
+        controls.spacing = 5
+        return row(label(title), NSView(), controls)
     }
 
-    private func updateControls() {
+    func refreshAppearance() {
+        appearancePicker.selectedSegment = AppAppearance.allCases.firstIndex(of: .current) ?? 0
+    }
+
+    @objc private func changeAppearance(_ sender: NSSegmentedControl) {
+        guard AppAppearance.allCases.indices.contains(sender.selectedSegment) else { return }
+        AppAppearance.allCases[sender.selectedSegment].apply()
+    }
+
+    func numberOfItems(in comboBox: NSComboBox) -> Int { fontNames.count }
+
+    func comboBox(_ comboBox: NSComboBox, objectValueForItemAt index: Int) -> Any? {
+        fontNames[index]
+    }
+
+    func comboBox(_ comboBox: NSComboBox, indexOfItemWithStringValue value: String) -> Int {
+        fontIndex(for: value) ?? NSNotFound
+    }
+
+    func comboBox(_ comboBox: NSComboBox, completedString prefix: String) -> String? {
+        guard !prefix.isEmpty else { return nil }
+        return fontNames.first { $0.range(of: prefix, options: [.anchored, .caseInsensitive]) != nil }
+    }
+
+    func comboBoxWillDismiss(_ notification: Notification) {
+        // AppKit updates the field after selectionDidChange and may keep it focused.
+        guard fontPicker.indexOfSelectedItem >= 0 else { return }
+        updateTypography(fontPicker)
+    }
+
+    private func fontIndex(for value: String) -> Int? {
+        let name = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return fontNames.firstIndex { $0.caseInsensitiveCompare(name) == .orderedSame }
+    }
+
+    private func refreshTypography() {
         let typography = EditorTypography.current
-        let item = fontPicker.itemArray.first { ($0.representedObject as? String) == typography.family }
-        fontPicker.select(item ?? fontPicker.item(at: 0))
+        let index = typography.family.flatMap(fontIndex(for:)) ?? 0
+        fontPicker.selectItem(at: index)
+        fontPicker.stringValue = fontNames[index]
         sizeField.integerValue = typography.size
         sizeStepper.integerValue = typography.size
         heightField.integerValue = typography.lineHeight
         heightStepper.integerValue = typography.lineHeight
-        updateAutosaveControls()
     }
 
-    private func updateAutosaveControls() {
+    private func refreshAutosave() {
         let autosave = EditorAutosaveSettings.current
         autosaveToggle.state = autosave.enabled ? .on : .off
         autosaveDelay.stringValue = String(autosave.delayMilliseconds)
         autosaveDelay.isEnabled = autosave.enabled
+        delayLabel.textColor = autosave.enabled ? AppPalette.text : AppPalette.disabledText
+        delayHint.textColor = autosave.enabled ? AppPalette.mutedText : AppPalette.disabledText
+        delayUnit.textColor = autosave.enabled ? AppPalette.secondaryText : AppPalette.disabledText
     }
 
-    @objc private func updateTypography(_ sender: NSControl) {
+    private func typography(from sender: NSControl) -> EditorTypography {
         let current = EditorTypography.current
         let size = sender === sizeStepper ? sizeStepper.integerValue
             : Int(sizeField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)) ?? current.size
         let height = sender === heightStepper ? heightStepper.integerValue
             : Int(heightField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)) ?? current.lineHeight
-        EditorTypography(family: fontPicker.selectedItem?.representedObject as? String,
-                         size: size, lineHeight: height).save()
-        updateControls()
+        var family = current.family
+        if sender === fontPicker, let index = fontIndex(for: fontPicker.stringValue) {
+            family = index == 0 ? nil : fontNames[index]
+        }
+        return EditorTypography(family: family, size: size, lineHeight: height)
+    }
+
+    func controlTextDidChange(_ notification: Notification) {
+        guard let field = notification.object as? NSTextField,
+              field === fontPicker || field === sizeField || field === heightField else { return }
+        // Only the sample follows uncommitted input. Keep open documents stable while typing.
+        let draft = typography(from: field)
+        guard EditorTypography.sizeRange.contains(draft.size),
+              EditorTypography.lineHeightRange.contains(draft.lineHeight) else { return }
+        preview.applyTypography(draft)
+    }
+
+    @objc private func updateTypography(_ sender: NSControl) {
+        let previous = EditorTypography.current
+        typography(from: sender).save()
+        refreshTypography()
+        // Unchanged or rejected input does not send a typography notification.
+        if previous == .current { preview.applyTypography(previous) }
     }
 
     func controlTextDidEndEditing(_ notification: Notification) {
@@ -231,12 +398,16 @@ final class EditorSettingsController: NSWindowController, NSTextFieldDelegate {
         let delay = Int(autosaveDelay.stringValue.trimmingCharacters(in: .whitespacesAndNewlines))
             ?? EditorAutosaveSettings.current.delayMilliseconds
         EditorAutosaveSettings(enabled: autosaveToggle.state == .on, delayMilliseconds: delay).save()
-        updateAutosaveControls()
+        refreshAutosave()
     }
 
     @objc private func resetSettings(_ sender: Any?) {
+        window?.makeFirstResponder(nil)
+        AppAppearance.system.apply()
         EditorTypography.defaults.save()
         EditorAutosaveSettings.defaults.save()
-        updateControls()
+        refreshAppearance()
+        refreshTypography()
+        refreshAutosave()
     }
 }

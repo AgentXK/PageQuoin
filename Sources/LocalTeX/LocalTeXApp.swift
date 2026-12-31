@@ -6,7 +6,7 @@ enum AppIdentity {
 
 private final class LocalTeXApplication: NSApplication {
     override func terminate(_ sender: Any?) {
-        (delegate as? AppDelegate)?.captureProjectBeforeQuit()
+        (delegate as? AppDelegate)?.prepareForQuit()
         super.terminate(sender)
     }
 }
@@ -27,28 +27,35 @@ enum LocalTeXApp {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenuDelegate {
-    static let enginePathKey = "TectonicExecutable"
-    static let typstPathKey = "TypstExecutable"
+enum AppAppearance: String, CaseIterable {
+    case system = "System"
+    case light = "Light"
+    case dark = "Dark"
 
-    private enum Appearance: String, CaseIterable {
-        case system = "System"
-        case light = "Light"
-        case dark = "Dark"
+    private static let preferenceKey = "AppAppearance"
 
-        var appKit: NSAppearance? {
-            switch self {
-            case .system: nil
-            case .light: NSAppearance(named: .aqua)
-            case .dark: NSAppearance(named: .darkAqua)
-            }
+    static var current: Self {
+        UserDefaults.standard.string(forKey: preferenceKey).flatMap(Self.init(rawValue:)) ?? .system
+    }
+
+    var appKit: NSAppearance? {
+        switch self {
+        case .system: nil
+        case .light: NSAppearance(named: .aqua)
+        case .dark: NSAppearance(named: .darkAqua)
         }
     }
 
-    private static let appearanceKey = "AppAppearance"
-    private var selectedAppearance: Appearance {
-        UserDefaults.standard.string(forKey: Self.appearanceKey).flatMap(Appearance.init(rawValue:)) ?? .system
+    func apply() {
+        UserDefaults.standard.set(rawValue, forKey: Self.preferenceKey)
+        NSApp.appearance = appKit
     }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenuDelegate {
+    static let enginePathKey = "TectonicExecutable"
+    static let typstPathKey = "TypstExecutable"
 
     private let projectHistory = ProjectHistory()
     private let projectOpenPanelDelegate = ProjectOpenPanelDelegate()
@@ -161,7 +168,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         return false
     }
 
-    func captureProjectBeforeQuit() {
+    func prepareForQuit() {
+        editorSettings?.window?.makeFirstResponder(nil)
         let active = workspace ?? NSApp.orderedWindows.lazy.compactMap { $0.contentViewController as? WorkspaceController }.first
         let current = projectOpenTask == nil ? active.flatMap(snapshot) : nil
         projectBeforeQuit = current ?? projectHistory.recentProjects().first
@@ -203,7 +211,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let settings = editorSettings ?? EditorSettingsController()
         editorSettings = settings
         settings.showWindow(sender)
-        settings.window?.makeKeyAndOrderFront(sender)
     }
 
     @objc func newFile(_ sender: Any?) {
@@ -581,14 +588,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     @objc private func chooseAppearance(_ item: NSMenuItem) {
-        guard let value = item.representedObject as? String, let appearance = Appearance(rawValue: value) else { return }
-        UserDefaults.standard.set(appearance.rawValue, forKey: Self.appearanceKey)
-        NSApp.appearance = appearance.appKit
+        guard let value = item.representedObject as? String, let appearance = AppAppearance(rawValue: value) else { return }
+        appearance.apply()
+        editorSettings?.refreshAppearance()
     }
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         if item.action == #selector(chooseAppearance(_:)) {
-            item.state = (item.representedObject as? String) == selectedAppearance.rawValue ? .on : .off
+            item.state = (item.representedObject as? String) == AppAppearance.current.rawValue ? .on : .off
         }
         if item.action == #selector(toggleSidebar(_:)) {
             item.state = workspace?.isSidebarVisible == true ? .on : .off
@@ -639,7 +646,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     func installMenus() {
-        NSApp.appearance = selectedAppearance.appKit
+        NSApp.appearance = AppAppearance.current.appKit
         let bar = NSMenu()
         NSApp.mainMenu = bar
 
@@ -743,11 +750,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let view = menu("View")
         add(view, "Show Sidebar", #selector(toggleSidebar(_:)), "s", target: self, modifiers: [.command, .option])
         let appearanceMenu = NSMenu(title: "Appearance")
-        for appearance in Appearance.allCases {
+        for appearance in AppAppearance.allCases {
             let item = appearanceMenu.addItem(withTitle: appearance.rawValue, action: #selector(chooseAppearance(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = appearance.rawValue
-            item.state = appearance == selectedAppearance ? .on : .off
+            item.state = appearance == AppAppearance.current ? .on : .off
         }
         let appearance = NSMenuItem(title: "Appearance", action: nil, keyEquivalent: "")
         appearance.submenu = appearanceMenu
